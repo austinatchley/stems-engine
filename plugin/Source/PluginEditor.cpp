@@ -1,0 +1,170 @@
+#include "PluginEditor.h"
+
+namespace
+{
+    const juce::Colour windowBg { 0xff14171a };
+    const juce::Colour textDim  { 0xff8a939e };
+    const juce::Colour errorCol { 0xffff6b6b };
+    const juce::Colour accent   { 0xffff9f1c };
+}
+
+StemPromptEditor::StemPromptEditor (StemPromptProcessor& p)
+    : AudioProcessorEditor (p), processor (p)
+{
+    formatManager.registerBasicFormats();
+
+    title.setFont (juce::FontOptions (18.0f, juce::Font::bold));
+    title.setColour (juce::Label::textColourId, accent);
+    addAndMakeVisible (title);
+
+    sourceView.onFileDropped = [this] (const juce::File& f)
+    {
+        processor.setSourceFile (f);
+        statusLabel.setText ({}, juce::dontSendNotification);
+    };
+    sourceView.setFile (processor.getSourceFile());
+    addAndMakeVisible (sourceView);
+
+    promptBox.setTextToShowWhenEmpty ("e.g. drums without the kick, everything except vocals",
+                                      textDim);
+    promptBox.setText (processor.getPrompt(), false);
+    promptBox.setFont (juce::FontOptions (15.0f));
+    promptBox.onTextChange = [this] { processor.setPrompt (promptBox.getText()); };
+    promptBox.onReturnKey  = [this] { if (! processor.getJobRunner().getStatus().isBusy()) startOrCancel(); };
+    addAndMakeVisible (promptBox);
+
+    runButton.onClick = [this] { startOrCancel(); };
+    addAndMakeVisible (runButton);
+
+    interpretation.setColour (juce::Label::textColourId, textDim);
+    interpretation.setFont (juce::FontOptions (13.0f));
+    addAndMakeVisible (interpretation);
+
+    addAndMakeVisible (progressBar);
+
+    statusLabel.setFont (juce::FontOptions (13.0f));
+    addAndMakeVisible (statusLabel);
+
+    resultView.setFile (processor.getResultFile());
+    addAndMakeVisible (resultView);
+
+    revealButton.onClick = [this]
+    {
+        auto f = resultView.getFile();
+        if (f.existsAsFile())
+            f.revealToUser();
+    };
+    addAndMakeVisible (revealButton);
+
+    processor.getJobRunner().addChangeListener (this);
+    refreshFromStatus();
+
+    setResizable (true, true);
+    setResizeLimits (420, 360, 1200, 900);
+    setSize (560, 420);
+}
+
+StemPromptEditor::~StemPromptEditor()
+{
+    processor.getJobRunner().removeChangeListener (this);
+}
+
+void StemPromptEditor::startOrCancel()
+{
+    auto& runner = processor.getJobRunner();
+    if (runner.getStatus().isBusy())
+    {
+        runner.cancel();
+        return;
+    }
+
+    const auto source = sourceView.getFile();
+    const auto prompt = promptBox.getText().trim();
+    if (! ClipView::isSupportedAudioFile (source))
+    {
+        statusLabel.setColour (juce::Label::textColourId, errorCol);
+        statusLabel.setText ("Drop an audio clip first.", juce::dontSendNotification);
+        return;
+    }
+    if (prompt.isEmpty())
+    {
+        statusLabel.setColour (juce::Label::textColourId, errorCol);
+        statusLabel.setText ("Describe what to keep.", juce::dontSendNotification);
+        promptBox.grabKeyboardFocus();
+        return;
+    }
+    runner.start (source, prompt);
+}
+
+void StemPromptEditor::changeListenerCallback (juce::ChangeBroadcaster*)
+{
+    refreshFromStatus();
+}
+
+void StemPromptEditor::refreshFromStatus()
+{
+    using State = JobStatus::State;
+    const auto s = processor.getJobRunner().getStatus();
+
+    runButton.setButtonText (s.isBusy() ? "Cancel" : "Separate");
+    sourceView.setEnabled (! s.isBusy());
+
+    // -1 makes the JUCE progress bar show an indeterminate spinner.
+    progressValue = (s.state == State::connecting || s.state == State::queued) ? -1.0
+                  : s.state == State::idle ? 0.0
+                                           : s.progress;
+
+    if (s.planSummary.isNotEmpty())
+        interpretation.setText ("Interpreted as: " + s.planSummary, juce::dontSendNotification);
+
+    statusLabel.setColour (juce::Label::textColourId,
+                           s.state == State::error ? errorCol : juce::Colours::white);
+    switch (s.state)
+    {
+        case State::idle:       statusLabel.setText ({}, juce::dontSendNotification); break;
+        case State::error:      statusLabel.setText (s.error, juce::dontSendNotification); break;
+        case State::done:       statusLabel.setText ("Done. Drag the result into FL.", juce::dontSendNotification); break;
+        default:                statusLabel.setText (s.stage, juce::dontSendNotification); break;
+    }
+
+    if (s.state == State::done && s.resultFile.existsAsFile()
+        && s.resultFile != resultView.getFile())
+    {
+        resultView.setFile (s.resultFile);
+        processor.setResultFile (s.resultFile);
+    }
+    revealButton.setEnabled (resultView.getFile().existsAsFile());
+}
+
+void StemPromptEditor::paint (juce::Graphics& g)
+{
+    g.fillAll (windowBg);
+}
+
+void StemPromptEditor::resized()
+{
+    auto r = getLocalBounds().reduced (14);
+
+    title.setBounds (r.removeFromTop (26));
+    r.removeFromTop (6);
+
+    const int clipH = juce::jmax (80, (r.getHeight() - 150) / 2);
+    sourceView.setBounds (r.removeFromTop (clipH));
+    r.removeFromTop (10);
+
+    auto row = r.removeFromTop (32);
+    runButton.setBounds (row.removeFromRight (100));
+    row.removeFromRight (8);
+    promptBox.setBounds (row);
+
+    r.removeFromTop (4);
+    interpretation.setBounds (r.removeFromTop (20));
+    progressBar.setBounds (r.removeFromTop (16));
+    statusLabel.setBounds (r.removeFromTop (22));
+    r.removeFromTop (6);
+
+    auto bottom = r.removeFromBottom (28);
+    revealButton.setBounds (bottom.removeFromRight (130));
+    r.removeFromBottom (6);
+    resultView.setBounds (r);
+}

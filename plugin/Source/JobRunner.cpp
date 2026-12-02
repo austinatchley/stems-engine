@@ -1,0 +1,142 @@
+#include "JobRunner.h"
+
+JobRunner::JobRunner() : juce::Thread ("StemPrompt job") {}
+
+JobRunner::~JobRunner()
+{
+    stopThread (4000);
+}
+
+void JobRunner::setServerUrl (const juce::String& url)
+{
+    const juce::ScopedLock sl (lock);
+    serverUrl = url;
+}
+
+juce::String JobRunner::getServerUrl() const
+{
+    const juce::ScopedLock sl (lock);
+    return serverUrl;
+}
+
+bool JobRunner::start (const juce::File& source, const juce::String& prompt)
+{
+    if (isThreadRunning())
+    {
+        if (getStatus().isBusy())
+            return false;
+        stopThread (1000);  // previous run finished, thread is just winding down
+    }
+
+    {
+        const juce::ScopedLock sl (lock);
+        pendingSource = source;
+        pendingPrompt = prompt;
+    }
+
+    JobStatus s;
+    s.state = JobStatus::State::connecting;
+    s.stage = "Connecting";
+    setStatus (s);
+    startThread();
+    return true;
+}
+
+void JobRunner::cancel()
+{
+    signalThreadShouldExit();
+    notify();  // wake the polling wait() immediately
+}
+
+JobStatus JobRunner::getStatus() const
+{
+    const juce::ScopedLock sl (lock);
+    return status;
+}
+
+void JobRunner::setStatus (const JobStatus& s)
+{
+    {
+        const juce::ScopedLock sl (lock);
+        status = s;
+    }
+    sendChangeMessage();
+}
+
+JobStatus JobRunner::fromJson (const juce::var& j)
+{
+    using State = JobStatus::State;
+    JobStatus s;
+    const auto st = j.getProperty ("status", "").toString();
+    s.state = st == "queued"    ? State::queued
+            : st == "running"   ? State::running
+            : st == "done"      ? State::done
+            : st == "cancelled" ? State::cancelled
+                                : State::error;
+    s.jobId       = j.getProperty ("id", "").toString();
+    s.progress    = (double) j.getProperty ("progress", 0.0);
+    s.stage       = j.getProperty ("stage", "").toString();
+    s.planSummary = j.getProperty ("plan_summary", "").toString();
+    if (j.getProperty ("error", {}).isString())
+        s.error = j.getProperty ("error", {}).toString();
+    if (j.getProperty ("result_path", {}).isString())
+        s.resultFile = juce::File (j.getProperty ("result_path", {}).toString());
+    if (st.isEmpty())
+        s.error = "Malformed response from server";
+    return s;
+}
+
+void JobRunner::run()
+{
+    juce::File source;
+    juce::String prompt;
+    {
+        const juce::ScopedLock sl (lock);
+        source = pendingSource;
+        prompt = pendingPrompt;
+    }
+
+    BackendClient client (getServerUrl());
+    auto fail = [this] (const juce::String& msg)
+    {
+        JobStatus s;
+        s.state = JobStatus::State::error;
+        s.error = msg;
+        setStatus (s);
+    };
+
+    if (auto h = client.get ("/health"); ! h.ok())
+        return fail (h.error);
+
+    auto body = std::make_unique<juce::DynamicObject>();
+    body->setProperty ("source_path", source.getFullPathName());
+    body->setProperty ("prompt", prompt);
+    auto submitted = client.post ("/jobs", juce::var (body.release()));
+    if (! submitted.ok())
+        return fail (submitted.error);
+
+    auto current = fromJson (submitted.json);
+    setStatus (current);
+
+    while (! threadShouldExit())
+    {
+        wait (250);
+        if (threadShouldExit())
+            break;
+
+        auto r = client.get ("/jobs/" + current.jobId);
+        if (! r.ok())
+            return fail (r.error);
+
+        current = fromJson (r.json);
+        setStatus (current);
+        if (! current.isBusy())
+            return;
+    }
+
+    // Cancelled by the user (or the plugin is being destroyed).
+    client.del ("/jobs/" + current.jobId);
+    current.state = JobStatus::State::cancelled;
+    current.stage = "Cancelled";
+    setStatus (current);
+}

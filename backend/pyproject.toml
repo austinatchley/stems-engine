@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "stemprompt"
+version = "0.1.0"
+description = "Local text-prompted stem separation server for the StemPrompt DAW plugin"
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn>=0.29",
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "soundfile>=0.12",
+]
+
+[project.optional-dependencies]
+# Fixed-stem separation (drums/bass/vocals/other[/guitar/piano]).
+demucs = ["demucs>=4.0.1", "torch>=2.1", "torchaudio>=2.1"]
+# Free-text queries ("the hi-hats", "pluck synth"). AudioSep is not on PyPI:
+# clone https://github.com/Audio-AGI/AudioSep, put it on PYTHONPATH and
+# download its checkpoint (see docs/DESIGN.md §4.3).
+audiosep = ["torch>=2.1", "librosa>=0.10"]
+dev = ["pytest>=8", "httpx>=0.27"]
+
+[project.scripts]
+stemprompt-server = "stemprompt.server:main"
+
+[tool.setuptools.packages.find]
+include = ["stemprompt*"]

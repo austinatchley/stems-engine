@@ -1,0 +1,257 @@
+# StemPrompt — Low-Level Design
+
+Text-prompted stem separation inside FL Studio. You drag a clip into a VST3,
+type what you want ("drums without the kick"), and drag a single WAV back
+onto the Playlist.
+
+## 1. Architecture
+
+```
+┌──────────── FL Studio ────────────┐          ┌──────── stemprompt-server (Python) ────────┐
+│ Browser / Edison ──drag──┐        │          │                                             │
+│                          ▼        │  HTTP    │  server.py   FastAPI on 127.0.0.1:47800     │
+│  StemPrompt.vst3 (JUCE)           │  JSON    │     │                                       │
+│   ClipView(source) ← file path    │ ───────► │  jobs.py     queue + 1 worker thread        │
+│   TextEditor(prompt)              │          │     │                                       │
+│   JobRunner (bg thread) ──poll──► │ ◄─────── │  engine.py   plan → separate → combine      │
+│   ClipView(result) ──drag──┐      │          │     ├─ planner.py    prompt → Plan          │
+│                            ▼      │          │     ├─ demucs_sep    fixed stems (cached)   │
+│  Playlist / Channel Rack          │          │     └─ audiosep_sep  text queries (cached)  │
+└───────────────────────────────────┘          │  writes ~/Documents/StemPrompt/*.wav        │
+                                               └─────────────────────────────────────────────┘
+```
+
+**Why two processes?**
+- The models are PyTorch. Embedding Python or libtorch in a plugin makes FL
+  load gigabytes into its own process, and a model crash would take FL down.
+- A separate process keeps models loaded between jobs, so the plugin stays
+  small (~5 MB) and every instance in a project shares one GPU.
+- Plugin and server run on the same machine, so the plugin sends **file paths,
+  not audio bytes**. Nothing is uploaded.
+
+## 2. Repository layout
+
+```
+backend/
+  pyproject.toml                 deps; extras: [demucs], [audiosep], [dev]
+  stemprompt/
+    server.py                    HTTP API + CLI entry point (stemprompt-server)
+    jobs.py                      JobManager: queue, single worker, cancellation
+    engine.py                    Engine.run(): executes a Plan; StemCache
+    planner.py                   parse_prompt(): text → Plan
+    audio.py                     load/save/resample/channel+length matching
+    separators/
+      base.py                    StemSeparator / QuerySeparator protocols
+      demucs_sep.py              Demucs adapter
+      audiosep_sep.py            AudioSep adapter (text queries)
+  tests/                         pytest; fake separators, no model downloads
+plugin/
+  CMakeLists.txt                 JUCE 8 via FetchContent (or -DJUCE_DIR)
+  Source/
+    PluginProcessor.{h,cpp}      pass-through audio, owns JobRunner, saves state
+    PluginEditor.{h,cpp}         UI layout and wiring
+    ClipView.{h,cpp}             waveform tile; drop target / drag source
+    JobRunner.{h,cpp}            background thread: submit, poll, cancel
+    BackendClient.{h,cpp}        blocking JSON-over-HTTP (juce::URL)
+  tools/smoke_test.cpp           headless JobRunner test against a live server
+```
+
+## 3. HTTP API (v0)
+
+All JSON. Errors are `{"detail": "<message>"}` with a 4xx status, and the
+plugin shows `detail` as-is, so messages are written for musicians.
+
+| Method | Path | Body | Returns |
+|---|---|---|---|
+| GET | `/health` | – | `{status, version, stems[], stem_model, text_model, output_dir}` |
+| POST | `/plan` | `{prompt}` | Plan dict incl. `summary` (dry run, no audio) |
+| POST | `/jobs` | `{source_path, prompt, output_dir?}` | 202 + Job |
+| GET | `/jobs/{id}` | – | Job |
+| DELETE | `/jobs/{id}` | – | Job (cancel requested) |
+
+`Job = {id, status, stage, progress, error, result_path, plan_summary, ...}`
+`status ∈ queued | running | done | error | cancelled`
+
+The prompt is parsed during `POST /jobs`, so a bad prompt fails right away
+with a 400 instead of sitting in the queue.
+
+## 4. Backend
+
+### 4.1 Planner (`planner.py`)
+
+Rule-based so it is instant, offline and predictable. Output:
+
+```python
+Plan(keep_stems=[...],                 # subset of the Demucs stems
+     add_queries=[Term(value, host)],  # text queries to add
+     remove_queries=[Term(value, host)])
+```
+
+- **Tokenizing.** The prompt is split on marker words. Exclude markers
+  (`except, without, minus, no, but not, remove, mute, …`) switch to
+  *exclude* mode. Include switches (`plus, with, keep, but keep, …`) switch
+  back. Separators (`and , & /`) keep the current mode, so "no vocals and
+  bass" excludes both.
+- **Term resolution, in order:**
+  1. Group alias: `everything`, `instrumental`/`karaoke` (= all − vocals),
+     `beat`/`rhythm section` (= drums + bass)
+  2. Stem synonym: `vox` → vocals, `percussion` → drums, …
+  3. Otherwise it's a **free-text query**, routed to a *host stem* by keyword
+     (`kick, hats` → drums; `808, sub` → bass; `pad, pluck, strings` →
+     other; …). An unknown term searches the whole mix.
+- **Simplifications:**
+  - Only exclusions → start from the full mix.
+  - An added query whose host stem is already kept is dropped, since that
+    sound is already in the output.
+  - A removal from a stem that isn't kept is dropped.
+- Words for guitar/piano become stems with `htdemucs_6s`, and queries inside
+  `other` with the 4-stem models.
+
+Swap point: an LLM planner only has to return the same `Plan`. It's worth
+adding for prompts like "the part that comes in at the drop".
+
+### 4.2 Engine (`engine.py`)
+
+1. Load the source as float32 `(channels, samples)` at its own sample rate.
+2. `parse_prompt` → Plan. Stop early if the plan needs a text model and none
+   is loaded. The error suggests rephrasing with stem names.
+3. **Stems.** Skipped if the plan is pass-through or needs nothing from
+   Demucs. Otherwise they come from the `StemCache`, keyed by
+   `sha1(file bytes)` + model, so re-prompting the same clip is instant.
+   Stems are stored as `.npy` at the source rate.
+4. **Combine the fixed stems:**
+   - all kept → original mix (no separation artifacts)
+   - `residual_mode` and fewer dropped than kept → `mix − Σ dropped`. This
+     keeps the parts Demucs misassigns, which usually sounds better for
+     "everything except X".
+   - else → `Σ kept`
+5. **Queries.** `result ± QuerySeparator(host_stem or mix, query)`.
+   Host-less removals search the current result. Each estimate is cached per
+   (file, host, query).
+6. Write a **32-bit float WAV** with the same rate, channels and length as the
+   source, so the result lines up sample-for-sample when dropped at the
+   clip's start. Float means summing and subtracting can't clip, and levels
+   match the original.
+   Name: `<source>__<prompt-slug>__<hash6>.wav` in the output dir. Every
+   result gets a new name, so FL never plays a stale cached sample.
+
+Progress: load 0–5 %, Demucs 5–60 %, queries 60–95 %, write 95–100 %.
+Cancellation is checked between stages; a running model call can't be
+interrupted mid-way.
+
+### 4.3 Separators
+
+The `StemSeparator` and `QuerySeparator` protocols in `separators/base.py` are
+the only things the engine depends on.
+
+- **Demucs** (`demucs_sep.py`): low-level `get_model` + `apply_model` API
+  (works on demucs 4.0.x from PyPI). Handles resampling to the model rate and
+  mono↔stereo conversion, then converts back. Device is auto-picked:
+  CUDA → MPS → CPU. Models: `htdemucs` (default, fast), `htdemucs_ft` (better,
+  4× slower), `htdemucs_6s` (adds guitar/piano).
+- **AudioSep** (`audiosep_sep.py`): 32 kHz mono model, run per channel to keep
+  stereo. Not on PyPI: clone `Audio-AGI/AudioSep`, download its checkpoint,
+  and start with `--text-backend audiosep --audiosep-root <clone>`.
+  **Not yet exercised end-to-end.**
+- **SAM Audio / others:** add a sibling adapter with the same
+  `separate(audio, sr, query)` method and a `--text-backend` choice.
+
+### 4.4 Jobs (`jobs.py`)
+
+One worker thread. Separation already saturates the GPU or CPU, so jobs run
+one at a time and queue up. Callers get snapshots of jobs, never live
+objects. The last 100 finished jobs are kept in memory and older ones are
+pruned. There is no persistence: a server restart forgets jobs, but cached
+stems stay on disk.
+
+## 5. Plugin (JUCE 8, VST3)
+
+### 5.1 Threads
+
+| Thread | Does | Never does |
+|---|---|---|
+| Audio | `processBlock`: pass-through | locks, HTTP, allocation |
+| Message (UI) | editor, `JobRunner::start/cancel`, reads `getStatus()` | blocking HTTP |
+| `JobRunner` | health → submit → poll every 250 ms → DELETE on cancel | touch components |
+
+`JobRunner` keeps `JobStatus` behind a `CriticalSection` and calls
+`sendChangeMessage()`, which JUCE delivers asynchronously on the message
+thread to the editor's `ChangeListener`. The runner belongs to the
+**processor**, so closing the plugin window doesn't stop a job. Reopening it
+picks up the current status.
+
+### 5.2 Components
+
+- `ClipView(source)`: `FileDragAndDropTarget` for wav/aif/flac/ogg/mp3, with
+  an `AudioThumbnail` waveform so you can confirm the right clip went in.
+- Prompt `TextEditor`: Enter submits.
+- `Separate` / `Cancel` button.
+- "Interpreted as: …" label: the server's `plan_summary`, so you can see how
+  the prompt was read.
+- `ProgressBar`: spinner while connecting or queued, then real progress.
+- `ClipView(result)`: `mouseDrag` →
+  `DragAndDropContainer::performExternalDragDropOfFiles`, plus a "Show in
+  folder" button.
+
+### 5.3 State saved in the .flp
+
+A `ValueTree` holding `sourcePath`, `prompt`, `resultPath` and `serverUrl`,
+saved through `get/setStateInformation`. Audio isn't stored: the paths point
+at files on disk.
+
+## 6. FL Studio specifics and caveats
+
+- **Getting audio in.** Dragging from FL's **Browser**, Windows Explorer or
+  Edison's drag handle passes a real file path. Dragging a clip straight off
+  the Playlist may not give a usable path (needs testing). If it doesn't, the
+  workaround is the clip's sample in the Browser, or **Edison → drag**.
+- **Edited clips.** The source is the whole file on disk. Trims, fades and
+  stretching done in FL aren't applied. For those, consolidate or render the
+  clip first, then drop the rendered file.
+- **Getting audio out.** Dragging from the plugin onto the Playlist creates an
+  audio clip. Dragging onto the Channel Rack creates a sampler channel.
+  Results also stay in `~/Documents/StemPrompt`; add it to FL's Browser
+  folders (*Options → File settings*).
+- **Keyboard.** FL sends keystrokes to a focused plugin window. If typing
+  triggers FL shortcuts, click the prompt box first. The
+  `EDITOR_WANTS_KEYBOARD_FOCUS` flag is set.
+- **Placement.** It's an effect (pass-through), so put it in any mixer slot.
+  The plugin never changes the audio passing through it.
+
+## 7. Build and run
+
+Backend:
+```bash
+cd backend
+pip install -e ".[demucs,dev]"     # GPU: install the CUDA build of torch first
+pytest                             # model-free tests
+stemprompt-server                  # downloads htdemucs on first run (~80 MB)
+stemprompt-server --model htdemucs_6s --text-backend audiosep --audiosep-root ~/src/AudioSep
+```
+
+Plugin (Windows, VS 2022):
+```bash
+cd plugin
+cmake -B build -G "Visual Studio 17 2022"
+cmake --build build --config Release
+# copy build/StemPrompt_artefacts/Release/VST3/StemPrompt.vst3
+#   to C:\Program Files\Common Files\VST3, then rescan plugins in FL
+```
+
+Headless check against a running server:
+```bash
+cmake -B build -DSTEMPROMPT_BUILD_SMOKE_TEST=ON && cmake --build build --target stemprompt_smoke
+build/stemprompt_smoke_artefacts/Release/stemprompt_smoke loop.wav "drums without the kick"
+```
+
+## 8. Next steps (in rough priority order)
+
+1. Test drag-in and drag-out inside FL on Windows (§6).
+2. Exercise the AudioSep adapter end-to-end, then add a SAM Audio adapter and
+   compare them on real material.
+3. Auto-start the server from the plugin (`juce::ChildProcess`) when
+   `/health` fails, with the Python path set in a settings panel.
+4. Preview playback inside the plugin, to audition a result before dragging it.
+5. LLM planner fallback for prompts the rules can't parse. Show its plan
+   before running.
+6. `POST /plan` live preview while typing, debounced.

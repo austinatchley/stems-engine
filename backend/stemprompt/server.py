@@ -1,6 +1,7 @@
 """Local HTTP API used by the plugin. Binds to 127.0.0.1 only.
 
-    GET    /health            -> server + model info
+    GET    /health            -> server, model and GPU info
+    POST   /prepare           {"source_path"} -> 202 job (pre-separate stems on drop)
     POST   /plan              {"prompt"} -> interpretation, no audio processed
     POST   /jobs              {"source_path", "prompt", "output_dir"?} -> 202 job
     GET    /jobs/{id}         -> job status/progress/result_path
@@ -27,6 +28,10 @@ DEFAULT_PORT = 47800
 
 class PlanRequest(BaseModel):
     prompt: str
+
+
+class PrepareRequest(BaseModel):
+    source_path: str
 
 
 class JobRequest(BaseModel):
@@ -56,7 +61,14 @@ def create_app(engine: Engine, info: dict | None = None) -> FastAPI:
                 "stems": list(engine.available_stems),
                 "stem_model": engine.stem_sep.name if engine.stem_sep else None,
                 "text_model": engine.query_sep.name if engine.query_sep else None,
-                "output_dir": str(engine.output_dir), **info}
+                "output_dir": str(engine.output_dir),
+                "queued": jobs.queue_depth(), **info}
+
+    @app.post("/prepare", status_code=202)
+    def prepare(req: PrepareRequest):
+        if not Path(req.source_path).is_file():
+            raise HTTPException(400, f"Source file not found: {req.source_path}")
+        return jobs.prepare(req.source_path).to_dict()
 
     @app.post("/plan")
     def plan(req: PlanRequest):
@@ -97,36 +109,61 @@ def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="stemprompt-server")
     p.add_argument("--port", type=int, default=DEFAULT_PORT)
     p.add_argument("--device", default="auto", help="auto | cuda | mps | cpu")
-    p.add_argument("--model", default="htdemucs",
-                   help="Demucs model: htdemucs, htdemucs_ft, htdemucs_6s, ...")
-    p.add_argument("--shifts", type=int, default=1,
-                   help="Demucs test-time shifts (higher = better, slower)")
+    p.add_argument("--quality", choices=["auto", "fast", "balanced", "best"], default="auto",
+                   help="auto = balanced on NVIDIA GPUs with >=6 GB VRAM, fast otherwise")
+    p.add_argument("--model", default=None,
+                   help="Override the Demucs model (htdemucs, htdemucs_ft, htdemucs_6s, ...)")
+    p.add_argument("--shifts", type=int, default=None, help="Override Demucs shifts")
+    p.add_argument("--segment", type=float, default=None,
+                   help="Demucs chunk length in seconds; lower = less VRAM")
+    p.add_argument("--no-warmup", action="store_true")
     p.add_argument("--text-backend", choices=["none", "audiosep"], default="none")
     p.add_argument("--audiosep-root", default=None, help="Path to AudioSep git clone")
     p.add_argument("--output-dir", type=Path, default=out_default)
     p.add_argument("--cache-dir", type=Path, default=cache_default)
     args = p.parse_args(argv)
 
+    from . import gpu
     from .separators.demucs_sep import DemucsSeparator
 
+    if hint := gpu.cuda_install_hint():
+        print(f"[stemprompt] WARNING: {hint}")
+    device = gpu.pick_device(args.device)
+    gpu.configure_torch(device)
+    dinfo = gpu.device_info(device)
+    profile = gpu.auto_profile(device, dinfo.get("vram_gb"), args.quality)
+    profile = gpu.Profile(args.model or profile.model,
+                          args.shifts if args.shifts is not None else profile.shifts,
+                          profile.overlap,
+                          args.segment if args.segment is not None else profile.segment)
+    print(f"[stemprompt] device: {dinfo}")
+    print(f"[stemprompt] demucs profile: {profile}")
+
     try:
-        stem_sep = DemucsSeparator(args.model, args.device, shifts=args.shifts)
-        print(f"[stemprompt] {stem_sep.name} on {stem_sep.device}: {stem_sep.stems}")
+        stem_sep = DemucsSeparator.from_profile(profile, device)
+        if device != "cpu" and not args.no_warmup:
+            print(f"[stemprompt] warmed up in {stem_sep.warmup():.1f}s")
     except SeparatorUnavailable as e:
         stem_sep = None
         print(f"[stemprompt] WARNING: {e}")
+    except Exception as e:
+        # Most likely the first-run weight download (dl.fbaipublicfiles.com) failed.
+        raise SystemExit(f"[stemprompt] Could not load Demucs model '{profile.model}': {e}\n"
+                         "The first run downloads the weights (htdemucs ~80 MB, "
+                         "htdemucs_ft ~320 MB); check your connection or pass --model.")
 
     query_sep = None
     if args.text_backend == "audiosep":
         from .separators.audiosep_sep import AudioSepSeparator
         if not args.audiosep_root:
             p.error("--text-backend audiosep requires --audiosep-root")
-        query_sep = AudioSepSeparator(args.audiosep_root, args.device)
+        query_sep = AudioSepSeparator(args.audiosep_root, device)
         print(f"[stemprompt] text queries: audiosep on {query_sep.device}")
 
     engine = Engine(stem_sep, query_sep, args.cache_dir, args.output_dir)
     import uvicorn
-    uvicorn.run(create_app(engine), host="127.0.0.1", port=args.port, log_level="info")
+    info = {**dinfo, "profile": profile.to_dict()}
+    uvicorn.run(create_app(engine, info), host="127.0.0.1", port=args.port, log_level="info")
 
 
 if __name__ == "__main__":

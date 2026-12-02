@@ -36,6 +36,10 @@ class StemCache:
     def _dir(self, model: str, digest: str) -> Path:
         return self.root / re.sub(r"[^\w.-]", "_", model) / digest
 
+    def has_stems(self, model: str, digest: str, stems: tuple[str, ...]) -> bool:
+        d = self._dir(model, digest)
+        return all((d / f"{s}.npy").exists() for s in stems)
+
     def get_stems(self, model: str, digest: str, stems: tuple[str, ...]) -> dict | None:
         d = self._dir(model, digest)
         files = [d / f"{s}.npy" for s in stems]
@@ -95,6 +99,46 @@ class Engine:
     def plan(self, prompt: str) -> Plan:
         return parse_prompt(prompt, self.available_stems)
 
+    def _stems(self, mix: np.ndarray, sr: int, digest: str,
+               report: StageProgress) -> dict[str, np.ndarray]:
+        """Demucs stems for this file, from cache or freshly separated."""
+        if self.stem_sep is None:
+            raise SeparatorUnavailable("Demucs is not loaded on the server.")
+        model = self.stem_sep.name
+        cached = self.cache.get_stems(model, digest, self.stem_sep.stems)
+        if cached is not None:
+            report("Stems (cached)", 1.0)
+            return cached
+        report("Separating stems", 0.0)
+        if hasattr(self.stem_sep, "on_fallback"):  # surface OOM fallbacks in the plugin
+            self.stem_sep.on_fallback = lambda msg: report(msg, 0.0)
+        stems = self.stem_sep.separate(mix, sr, lambda p: report("Separating stems", p))
+        self.cache.put_stems(model, digest, stems)
+        return stems
+
+    def has_cached_stems(self, source: str | Path) -> bool:
+        if self.stem_sep is None:
+            return False
+        return self.cache.has_stems(self.stem_sep.name, A.file_digest(source),
+                                    self.stem_sep.stems)
+
+    def prepare(self, source: str | Path, progress: StageProgress | None = None,
+                cancelled: Callable[[], bool] = lambda: False) -> None:
+        """Speculatively separate a clip as soon as it is dropped, so the real
+        job (submitted once the prompt is typed) only has to combine stems."""
+        report = progress or (lambda stage, p: None)
+        source = Path(source)
+        if self.stem_sep is None or not source.is_file():
+            return
+        digest = A.file_digest(source)
+        if self.cache.has_stems(self.stem_sep.name, digest, self.stem_sep.stems):
+            report("Stems (cached)", 1.0)
+            return
+        if cancelled():
+            raise Cancelled()
+        mix, sr = A.load(source)
+        self._stems(mix, sr, digest, report)
+
     def run(self, source: str | Path, prompt: str,
             progress: StageProgress | None = None,
             cancelled: Callable[[], bool] = lambda: False,
@@ -131,17 +175,8 @@ class Engine:
                       (set(plan.keep_stems) != set(self.available_stems)
                        or any(q.host for q in plan.add_queries + plan.remove_queries)))
         if need_stems:
-            if self.stem_sep is None:
-                raise SeparatorUnavailable("Demucs is not loaded on the server.")
-            cached = self.cache.get_stems(model, digest, self.stem_sep.stems)
-            if cached is not None:
-                report("Stems (cached)", 0.6)
-                stems = cached
-            else:
-                report("Separating stems", 0.05)
-                stems = self.stem_sep.separate(
-                    mix, sr, lambda p: report("Separating stems", 0.05 + 0.55 * p))
-                self.cache.put_stems(model, digest, stems)
+            stems = self._stems(mix, sr, digest,
+                                lambda label, p: report(label, 0.05 + 0.55 * p))
         check()
 
         # 1. Base from fixed stems

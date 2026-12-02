@@ -80,3 +80,63 @@ def test_http_api(engine, mix_file):
     assert j["status"] == "done", j
     assert j["result_path"].endswith(".wav")
     assert c.get("/jobs/missing").status_code == 404
+
+
+def _wait(c, job_id, timeout=5.0):
+    import time
+    t = time.time()
+    while time.time() - t < timeout:
+        j = c.get(f"/jobs/{job_id}").json()
+        if j["status"] in ("done", "error", "cancelled"):
+            return j
+        time.sleep(0.02)
+    raise AssertionError(j)
+
+
+def test_prepare_caches_stems_for_later_job(engine, mix_file):
+    c = TestClient(create_app(engine))
+    j = c.post("/prepare", json={"source_path": str(mix_file)}).json()
+    assert j["kind"] == "prepare"
+    assert _wait(c, j["id"])["status"] == "done"
+    assert engine.has_cached_stems(mix_file)
+
+    job = c.post("/jobs", json={"source_path": str(mix_file), "prompt": "drums"}).json()
+    done = _wait(c, job["id"])
+    assert done["status"] == "done"
+    assert engine.stem_sep.calls == 1  # the user job reused the prepared stems
+
+
+def test_user_jobs_jump_ahead_of_prepares(tmp_path, mix_file):
+    import threading
+    from stemprompt.jobs import JobManager
+
+    order, gate = [], threading.Event()
+
+    class Recording(FakeStemSep):
+        def separate(self, audio, sr, progress=None):
+            gate.wait(5)
+            return super().separate(audio, sr)
+
+    eng = Engine(Recording(), None, tmp_path / "c", tmp_path / "o")
+    real_prepare, real_run = eng.prepare, eng.run
+    eng.prepare = lambda src, **kw: (order.append(("prepare", str(src))), real_prepare(src, **kw))[1]
+    eng.run = lambda src, prompt, **kw: (order.append(("run", prompt)), real_run(src, prompt, **kw))[1]
+
+    others = []
+    for i in range(3):
+        p = tmp_path / f"clip{i}.wav"
+        p.write_bytes(mix_file.read_bytes())  # same audio, separate paths
+        others.append(p)
+
+    jm = JobManager(eng)
+    jm.prepare(str(others[0]))           # starts running, blocks on gate
+    import time; time.sleep(0.1)
+    jm.prepare(str(others[1]))           # queued, priority 1
+    jm.prepare(str(others[1]))           # duplicate: merged
+    user = jm.submit(str(others[2]), "bass")  # queued, priority 0
+    gate.set()
+    for _ in range(200):
+        if jm.get(user.id).status == "done" and jm.queue_depth() == 0:
+            break
+        time.sleep(0.02)
+    assert [k for k, _ in order] == ["prepare", "run", "prepare"]

@@ -21,6 +21,7 @@ StemPromptEditor::StemPromptEditor (StemPromptProcessor& p)
     {
         processor.setSourceFile (f);
         statusLabel.setText ({}, juce::dontSendNotification);
+        prepareInBackground (f);
     };
     sourceView.setFile (processor.getSourceFile());
     addAndMakeVisible (sourceView);
@@ -56,6 +57,11 @@ StemPromptEditor::StemPromptEditor (StemPromptProcessor& p)
     };
     addAndMakeVisible (revealButton);
 
+    serverLabel.setFont (juce::FontOptions (12.0f));
+    serverLabel.setColour (juce::Label::textColourId, textDim);
+    addAndMakeVisible (serverLabel);
+    checkServer();
+
     processor.getJobRunner().addChangeListener (this);
     refreshFromStatus();
 
@@ -67,6 +73,67 @@ StemPromptEditor::StemPromptEditor (StemPromptProcessor& p)
 StemPromptEditor::~StemPromptEditor()
 {
     processor.getJobRunner().removeChangeListener (this);
+}
+
+// Fire-and-forget: ask the server to start Demucs on the clip right away, so
+// by the time the prompt is typed the stems are (usually) already cached.
+void StemPromptEditor::prepareInBackground (const juce::File& f)
+{
+    if (! ClipView::isSupportedAudioFile (f))
+        return;
+    const auto url = processor.getJobRunner().getServerUrl();
+    const auto path = f.getFullPathName();
+    processor.runInBackground ([url, path]
+    {
+        auto body = std::make_unique<juce::DynamicObject>();
+        body->setProperty ("source_path", path);
+        BackendClient (url).post ("/prepare", juce::var (body.release()), 1500);
+    });
+    checkServer();
+}
+
+void StemPromptEditor::checkServer()
+{
+    juce::Component::SafePointer<StemPromptEditor> safe (this);
+    const auto url = processor.getJobRunner().getServerUrl();
+    processor.runInBackground ([safe, url]
+    {
+        auto r = BackendClient (url).get ("/health", 1500);
+        juce::MessageManager::callAsync ([safe, r]
+        {
+            if (safe != nullptr)
+                safe->showServerInfo (r);
+        });
+    });
+}
+
+void StemPromptEditor::showServerInfo (const BackendClient::Response& r)
+{
+    if (! r.ok())
+    {
+        serverLabel.setColour (juce::Label::textColourId, errorCol);
+        serverLabel.setText ("Server offline: run stemprompt-server", juce::dontSendNotification);
+        return;
+    }
+    const auto& j = r.json;
+    const auto device = j.getProperty ("device", "?").toString();
+    const auto model = j.getProperty ("profile", {}).getProperty ("model", "").toString();
+    juce::String text;
+    if (device.startsWith ("cuda") || device == "mps")
+    {
+        text << "GPU: " << j.getProperty ("gpu", device).toString();
+        if (j.hasProperty ("vram_gb"))
+            text << " (" << j.getProperty ("vram_gb", 0).toString() << " GB)";
+        serverLabel.setColour (juce::Label::textColourId, textDim);
+    }
+    else
+    {
+        text << "CPU only (slow): see docs to enable your GPU";
+        serverLabel.setColour (juce::Label::textColourId, accent);
+    }
+    if (model.isNotEmpty())
+        text << "  |  " << model;
+    serverLabel.setText (text, juce::dontSendNotification);
 }
 
 void StemPromptEditor::startOrCancel()
@@ -122,7 +189,7 @@ void StemPromptEditor::refreshFromStatus()
     switch (s.state)
     {
         case State::idle:       statusLabel.setText ({}, juce::dontSendNotification); break;
-        case State::error:      statusLabel.setText (s.error, juce::dontSendNotification); break;
+        case State::error:      statusLabel.setText (s.error, juce::dontSendNotification); checkServer(); break;
         case State::done:       statusLabel.setText ("Done. Drag the result into FL.", juce::dontSendNotification); break;
         default:                statusLabel.setText (s.stage, juce::dontSendNotification); break;
     }
@@ -165,6 +232,8 @@ void StemPromptEditor::resized()
 
     auto bottom = r.removeFromBottom (28);
     revealButton.setBounds (bottom.removeFromRight (130));
+    bottom.removeFromRight (8);
+    serverLabel.setBounds (bottom);
     r.removeFromBottom (6);
     resultView.setBounds (r);
 }

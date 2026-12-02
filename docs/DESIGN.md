@@ -40,6 +40,7 @@ backend/
     engine.py                    Engine.run(): executes a Plan; StemCache
     planner.py                   parse_prompt(): text → Plan
     audio.py                     load/save/resample/channel+length matching
+    gpu.py                       device pick, CUDA-install check, quality presets, OOM ladder
     separators/
       base.py                    StemSeparator / QuerySeparator protocols
       demucs_sep.py              Demucs adapter
@@ -63,7 +64,8 @@ plugin shows `detail` as-is, so messages are written for musicians.
 
 | Method | Path | Body | Returns |
 |---|---|---|---|
-| GET | `/health` | – | `{status, version, stems[], stem_model, text_model, output_dir}` |
+| GET | `/health` | – | `{status, version, stems[], stem_model, text_model, output_dir, queued, device, gpu, vram_gb, cuda, profile}` |
+| POST | `/prepare` | `{source_path}` | 202 + Job (`kind: "prepare"`). Pre-separates stems; duplicates merged |
 | POST | `/plan` | `{prompt}` | Plan dict incl. `summary` (dry run, no audio) |
 | POST | `/jobs` | `{source_path, prompt, output_dir?}` | 202 + Job |
 | GET | `/jobs/{id}` | – | Job |
@@ -158,11 +160,55 @@ the only things the engine depends on.
 
 ### 4.4 Jobs (`jobs.py`)
 
-One worker thread. Separation already saturates the GPU or CPU, so jobs run
-one at a time and queue up. Callers get snapshots of jobs, never live
+One worker thread. Separation already saturates the GPU or CPU, and two jobs
+at once would also double VRAM use, so jobs run one at a time from a
+**priority queue**:
+
+- Priority 0, `separate`: the user pressed Separate.
+- Priority 1, `prepare`: a clip was dropped. Duplicate prepares for a path
+  already queued or running are merged.
+
+A user job never waits behind a *queued* pre-separation, only behind one
+that has already started. If that running prepare is for the same clip, the
+user job then finds the stems cached and finishes in well under a second. Callers get snapshots of jobs, never live
 objects. The last 100 finished jobs are kept in memory and older ones are
 pruned. There is no persistence: a server restart forgets jobs, but cached
 stems stay on disk.
+
+### 4.5 GPU performance
+
+The design assumes most users have an NVIDIA GPU. Everything still works on
+CPU, and Apple Silicon uses MPS.
+
+| Technique | Where | Effect |
+|---|---|---|
+| **Pre-separation on drop** | plugin → `POST /prepare` | Demucs runs while you type, so most jobs only combine cached stems (~instant) |
+| **Quality presets by hardware** | `gpu.auto_profile` | NVIDIA ≥ 6 GB VRAM → `balanced` (`htdemucs_ft`); otherwise `fast` (`htdemucs`). Override with `--quality fast/balanced/best` |
+| Model resident on the GPU | `DemucsSeparator.__init__` | Loaded and moved once; no per-job load cost |
+| Warm-up at start | `DemucsSeparator.warmup` | CUDA init and cuDNN autotuning happen before the first real job |
+| TF32 + `cudnn.benchmark` | `gpu.configure_torch` | ~1.5–2× faster convolutions and matmuls on RTX 30xx and newer, no audible change |
+| Work stays on the device | `_separate_on` | Resampling (`julius`) and normalisation on GPU: one upload, one download |
+| `torch.inference_mode` | both adapters | No autograd bookkeeping |
+| Batched channels | AudioSep, unchunked | L/R processed in one forward pass instead of two |
+| **Out-of-memory ladder** | `gpu.run_with_oom_fallback` | On CUDA OOM: retry with ½ then ¼ segment length, then CPU. The plugin shows the fallback in its status line. Matters because other GPU-heavy plugins in the project share VRAM |
+| Small-GPU guard | `auto_profile` | < 4 GB VRAM → 4 s segments from the start |
+| CUDA install check | `gpu.cuda_install_hint` | Plain `pip install torch` on Windows installs the **CPU-only** build. If `nvidia-smi` exists but torch can't see CUDA, the server prints the exact reinstall command |
+
+Rough expectations for a 3-minute stereo song on a recent mid-range NVIDIA
+GPU (from published Demucs numbers, not measured here): `fast` ≈ 3–6 s,
+`balanced` ≈ 12–25 s, `best` ≈ 2× balanced. CPU is typically 10–30× slower.
+With pre-separation, the wait after pressing Separate is usually just the
+text-query step (if any) plus writing the WAV.
+
+The plugin's footer shows what the server is running on, e.g.
+`GPU: NVIDIA GeForce RTX 4070 (12.0 GB) | htdemucs_ft`. If the server is on
+CPU, it shows a warning instead.
+
+Not done yet:
+- fp16/bf16 autocast for Demucs. It could roughly halve VRAM and time, but
+  needs a listening test for artifacts first.
+- Splitting a long file into segments as a batch.
+- Multi-GPU.
 
 ## 5. Plugin (JUCE 8, VST3)
 
@@ -172,6 +218,7 @@ stems stay on disk.
 |---|---|---|
 | Audio | `processBlock`: pass-through | locks, HTTP, allocation |
 | Message (UI) | editor, `JobRunner::start/cancel`, reads `getStatus()` | blocking HTTP |
+| Processor `ThreadPool` (1) | fire-and-forget `/prepare` on drop, `/health` for the footer | touch components (results go back through `callAsync` + `SafePointer`) |
 | `JobRunner` | health → submit → poll every 250 ms → DELETE on cancel | touch components |
 
 `JobRunner` keeps `JobStatus` behind a `CriticalSection` and calls
@@ -184,6 +231,7 @@ picks up the current status.
 
 - `ClipView(source)`: `FileDragAndDropTarget` for wav/aif/flac/ogg/mp3, with
   an `AudioThumbnail` waveform so you can confirm the right clip went in.
+  A drop immediately sends `POST /prepare`.
 - Prompt `TextEditor`: Enter submits.
 - `Separate` / `Cancel` button.
 - "Interpreted as: …" label: the server's `plan_summary`, so you can see how
@@ -192,6 +240,7 @@ picks up the current status.
 - `ClipView(result)`: `mouseDrag` →
   `DragAndDropContainer::performExternalDragDropOfFiles`, plus a "Show in
   folder" button.
+- Footer: server device, GPU name, VRAM and model, or "Server offline".
 
 ### 5.3 State saved in the .flp
 
@@ -220,12 +269,16 @@ at files on disk.
 
 ## 7. Build and run
 
-Backend:
+Backend (NVIDIA GPU; install the CUDA build of torch **first**):
 ```bash
 cd backend
-pip install -e ".[demucs,dev]"     # GPU: install the CUDA build of torch first
-pytest                             # model-free tests
-stemprompt-server                  # downloads htdemucs on first run (~80 MB)
+pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu124
+pip install -e ".[demucs,dev]"
+python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))"
+pytest                             # model-free tests (+ random-weight Demucs test)
+stemprompt-server                  # auto: balanced on GPU; downloads htdemucs_ft (~320 MB) once
+stemprompt-server --quality best   # slower, cleaner
+stemprompt-server --segment 4      # cap VRAM if other GPU plugins need room
 stemprompt-server --model htdemucs_6s --text-backend audiosep --audiosep-root ~/src/AudioSep
 ```
 
@@ -246,7 +299,8 @@ build/stemprompt_smoke_artefacts/Release/stemprompt_smoke loop.wav "drums withou
 
 ## 8. Next steps (in rough priority order)
 
-1. Test drag-in and drag-out inside FL on Windows (§6).
+1. Test drag-in and drag-out inside FL on Windows (§6). Benchmark the
+   presets on your GPU and adjust `auto_profile`'s thresholds to match.
 2. Exercise the AudioSep adapter end-to-end, then add a SAM Audio adapter and
    compare them on real material.
 3. Auto-start the server from the plugin (`juce::ChildProcess`) when

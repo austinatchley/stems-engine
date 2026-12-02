@@ -22,6 +22,10 @@ public:
 
     JobRunner& getJobRunner() noexcept { return jobRunner; }
 
+    // Short-lived HTTP side tasks (prepare-on-drop, health checks). Owned here,
+    // not detached, so the host can't unload the plugin while one is running.
+    void runInBackground (std::function<void()> fn) { backgroundPool.addJob (std::move (fn)); }
+
     // AudioProcessor
     void prepareToPlay (double, int) override {}
     void releaseResources() override {}
@@ -48,6 +52,7 @@ public:
 private:
     juce::ValueTree state { "StemPrompt" };
     JobRunner jobRunner;
+    juce::ThreadPool backgroundPool { 1 };  // destroyed first: waits for its jobs
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (StemPromptProcessor)
 };

@@ -18,6 +18,9 @@ private:
     void changeListenerCallback (juce::ChangeBroadcaster*) override;
     void startOrCancel();
     void refreshFromStatus();
+    void prepareInBackground (const juce::File&);
+    void checkServer();
+    void showServerInfo (const BackendClient::Response&);
 
     StemPromptProcessor& processor;
 
@@ -34,6 +37,7 @@ private:
     juce::Label statusLabel;
     ClipView resultView { ClipView::Mode::result, formatManager, thumbCache };
     juce::TextButton revealButton { "Show in folder" };
+    juce::Label serverLabel;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (StemPromptEditor)
 };

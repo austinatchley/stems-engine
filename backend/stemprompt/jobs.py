@@ -1,8 +1,20 @@
-"""Single-worker job queue. One worker because separation saturates the GPU/CPU;
-running jobs in parallel would only make each one slower."""
+"""Single-worker priority job queue.
+
+One worker because separation saturates the GPU; running two jobs at once
+only makes both slower and doubles VRAM use. Two kinds of job:
+
+- "separate": the user pressed Separate. Priority 0.
+- "prepare":  a clip was dropped; pre-compute its Demucs stems. Priority 1,
+  so a waiting user job always runs first. Duplicate prepares for the same
+  file are merged.
+
+If a user job arrives while a prepare for the same file is running, it simply
+waits; when it runs, the stems are already cached.
+"""
 
 from __future__ import annotations
 
+import itertools
 import queue
 import threading
 import time
@@ -14,13 +26,15 @@ from pathlib import Path
 from .engine import Cancelled, Engine
 
 TERMINAL = {"done", "error", "cancelled"}
+PRIORITY = {"separate": 0, "prepare": 1}
 
 
 @dataclass
 class Job:
     id: str
     source_path: str
-    prompt: str
+    prompt: str = ""
+    kind: str = "separate"  # separate | prepare
     output_dir: str | None = None
     status: str = "queued"  # queued | running | done | error | cancelled
     stage: str = "Queued"
@@ -29,12 +43,18 @@ class Job:
     result_path: str | None = None
     plan_summary: str | None = None
     created: float = field(default_factory=time.time)
+    started: float | None = None
     finished: float | None = None
     cancel_requested: bool = False
 
     def to_dict(self) -> dict:
         d = {k: v for k, v in self.__dict__.items() if k != "cancel_requested"}
+        if self.started and self.finished:
+            d["seconds"] = round(self.finished - self.started, 2)
         return d
+
+    def snapshot(self) -> "Job":
+        return Job(**self.__dict__)
 
 
 class JobManager:
@@ -43,26 +63,34 @@ class JobManager:
         self.keep_finished = keep_finished
         self._jobs: dict[str, Job] = {}
         self._lock = threading.Lock()
-        self._q: queue.Queue[str] = queue.Queue()
+        self._q: queue.PriorityQueue[tuple[int, int, str]] = queue.PriorityQueue()
+        self._seq = itertools.count()
         self._worker = threading.Thread(target=self._loop, name="stemprompt-worker",
                                         daemon=True)
         self._worker.start()
+
+    # ------------------------------------------------------------------ API
 
     def submit(self, source_path: str, prompt: str, output_dir: str | None = None) -> Job:
         # Validate the prompt up front so the plugin gets an immediate error.
         plan = self.engine.plan(prompt)
         job = Job(id=uuid.uuid4().hex[:12], source_path=source_path, prompt=prompt,
                   output_dir=output_dir, plan_summary=plan.summary())
+        return self._enqueue(job)
+
+    def prepare(self, source_path: str) -> Job:
         with self._lock:
-            self._jobs[job.id] = job
-            self._prune()
-        self._q.put(job.id)
-        return job
+            for j in self._jobs.values():
+                if (j.kind == "prepare" and j.source_path == source_path
+                        and j.status in ("queued", "running")):
+                    return j.snapshot()  # merge duplicate drops of the same clip
+        job = Job(id=uuid.uuid4().hex[:12], source_path=source_path, kind="prepare")
+        return self._enqueue(job)
 
     def get(self, job_id: str) -> Job | None:
         with self._lock:
             j = self._jobs.get(job_id)
-            return Job(**j.__dict__) if j else None  # snapshot
+            return j.snapshot() if j else None
 
     def cancel(self, job_id: str) -> Job | None:
         with self._lock:
@@ -71,7 +99,21 @@ class JobManager:
                 j.cancel_requested = True
                 if j.status == "queued":
                     j.status, j.stage, j.finished = "cancelled", "Cancelled", time.time()
-            return Job(**j.__dict__) if j else None
+            return j.snapshot() if j else None
+
+    def queue_depth(self) -> int:
+        with self._lock:
+            return sum(j.status == "queued" for j in self._jobs.values())
+
+    # ------------------------------------------------------------------ internals
+
+    def _enqueue(self, job: Job) -> Job:
+        with self._lock:
+            self._jobs[job.id] = job
+            self._prune()
+            snap = job.snapshot()
+        self._q.put((PRIORITY[job.kind], next(self._seq), job.id))
+        return snap
 
     def _update(self, job_id: str, **kw) -> None:
         with self._lock:
@@ -82,21 +124,30 @@ class JobManager:
     def _prune(self) -> None:
         done = sorted((j for j in self._jobs.values() if j.status in TERMINAL),
                       key=lambda j: j.finished or 0)
-        for j in done[:-self.keep_finished] if len(done) > self.keep_finished else []:
+        for j in done[:max(0, len(done) - self.keep_finished)]:
             del self._jobs[j.id]
 
     def _loop(self) -> None:
         while True:
-            job_id = self._q.get()
+            _, _, job_id = self._q.get()
             with self._lock:
                 job = self._jobs.get(job_id)
                 if job is None or job.status != "queued":
                     continue
-                job.status, job.stage = "running", "Starting"
+                job.status, job.stage, job.started = "running", "Starting", time.time()
+
+            def progress(stage, p, _id=job_id):
+                self._update(_id, stage=stage, progress=p)
+
             try:
+                if job.kind == "prepare":
+                    self.engine.prepare(job.source_path, progress=progress,
+                                        cancelled=lambda: job.cancel_requested)
+                    self._update(job_id, status="done", stage="Stems ready", progress=1.0,
+                                 finished=time.time())
+                    continue
                 res = self.engine.run(
-                    job.source_path, job.prompt,
-                    progress=lambda stage, p: self._update(job_id, stage=stage, progress=p),
+                    job.source_path, job.prompt, progress=progress,
                     cancelled=lambda: job.cancel_requested,
                     output_dir=Path(job.output_dir) if job.output_dir else None)
                 self._update(job_id, status="done", stage="Done", progress=1.0,

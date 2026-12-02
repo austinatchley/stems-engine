@@ -20,7 +20,7 @@ import numpy as np
 
 from .. import audio as A
 from .base import ProgressFn, SeparatorUnavailable
-from .demucs_sep import pick_device
+from .. import gpu
 
 MODEL_SR = 32000
 
@@ -29,7 +29,7 @@ class AudioSepSeparator:
     def __init__(self, root: str, device: str = "auto",
                  config: str = "config/audiosep_base.yaml",
                  checkpoint: str = "checkpoint/audiosep_base_4M_steps.ckpt",
-                 chunked: bool = True):
+                 chunked: bool | None = None):
         root_p = Path(root).expanduser().resolve()
         if not (root_p / "pipeline.py").exists():
             raise SeparatorUnavailable(f"AudioSep repo not found at {root_p}")
@@ -40,32 +40,60 @@ class AudioSepSeparator:
         except ImportError as e:
             raise SeparatorUnavailable(f"Could not import AudioSep: {e}") from e
         self.name = "audiosep"
-        self.device = pick_device(device)
-        self.chunked = chunked
+        self.device = gpu.pick_device(device)
+        gpu.configure_torch(self.device)
+        # Unchunked is fastest but VRAM grows with clip length; chunk on CPU/MPS
+        # by default and fall back to chunking on a GPU OOM.
+        self.chunked = chunked if chunked is not None else not self.device.startswith("cuda")
+        self.on_fallback = None
+        self._model_device = self.device
         self._model = build_audiosep(config_yaml=str(root_p / config),
                                      checkpoint_path=str(root_p / checkpoint),
                                      device=self.device)
 
     def separate(self, audio: np.ndarray, sr: int, query: str,
                  progress: ProgressFn | None = None) -> np.ndarray:
-        import torch
-
         n = audio.shape[-1]
         x = A.resample(audio, sr, MODEL_SR)
-        with torch.no_grad():
+
+        def attempt(a: gpu.Attempt):
+            # Ladder: full clip on GPU -> chunked on GPU (x2) -> CPU.
+            chunked = self.chunked or a.segment is not None or a.device == "cpu"
+            return self._run(x, query, a.device, chunked, progress)
+
+        out = gpu.run_with_oom_fallback(attempt, self.device,
+                                        None if not self.chunked else 10.0,
+                                        on_fallback=self.on_fallback)
+        if self._model_device != self.device:
+            self._model.to(self.device)
+            self._model_device = self.device
+        out = A.fit_length(out, x.shape[-1])
+        return A.fit_length(A.resample(out, MODEL_SR, sr), n)
+
+    def _run(self, x: np.ndarray, query: str, device: str, chunked: bool,
+             progress: ProgressFn | None) -> np.ndarray:
+        import torch
+
+        if self._model_device != device:
+            self._model.to(device)
+            self._model_device = device
+        with torch.inference_mode():
             cond = self._model.query_encoder.get_query_embed(
-                modality="text", text=[query], device=self.device)
+                modality="text", text=[query], device=device)
+            if not chunked:
+                # Both channels in one batched forward pass.
+                mix = torch.from_numpy(np.ascontiguousarray(x))[:, None, :].to(device)
+                inp = {"mixture": mix, "condition": cond.expand(mix.shape[0], -1)}
+                y = self._model.ss_model(inp)["waveform"][:, 0].float().cpu().numpy()
+                if progress:
+                    progress(1.0)
+                return y.astype(np.float32)
             chans = []
             for c in range(x.shape[0]):
-                inp = {"mixture": torch.from_numpy(x[c])[None, None, :].to(self.device),
+                inp = {"mixture": torch.from_numpy(x[c])[None, None, :].to(device),
                        "condition": cond}
-                if self.chunked:
-                    y = self._model.ss_model.chunk_inference(inp)
-                    y = np.asarray(y).squeeze()
-                else:
-                    y = self._model.ss_model(inp)["waveform"].squeeze().cpu().numpy()
-                chans.append(y.astype(np.float32))
+                y = np.asarray(self._model.ss_model.chunk_inference(inp)).squeeze()
+                chans.append(A.fit_length(y.astype(np.float32)[None], x.shape[-1])[0])
                 if progress:
                     progress((c + 1) / x.shape[0])
-        out = A.fit_length(np.stack(chans), x.shape[-1])
-        return A.fit_length(A.resample(out, MODEL_SR, sr), n)
+            return np.stack(chans)

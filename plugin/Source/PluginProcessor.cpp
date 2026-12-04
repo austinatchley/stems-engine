@@ -1,12 +1,12 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include "ServerControl.h"
 
 namespace ids
 {
     static const juce::Identifier source { "sourcePath" };
     static const juce::Identifier prompt { "prompt" };
     static const juce::Identifier result { "resultPath" };
-    static const juce::Identifier server { "serverUrl" };
 }
 
 StemPromptProcessor::StemPromptProcessor()
@@ -14,7 +14,21 @@ StemPromptProcessor::StemPromptProcessor()
                           .withInput ("Input", juce::AudioChannelSet::stereo(), true)
                           .withOutput ("Output", juce::AudioChannelSet::stereo(), true))
 {
+    settings = AppSettings::load();
+    jobRunner.setSettings (settings);
+    previewFormats.registerBasicFormats();
+    previewThread.startThread();
 }
+
+StemPromptProcessor::~StemPromptProcessor()
+{
+    shuttingDown = true;          // background jobs poll this and return
+    ++prepareGeneration;
+    stopPreview();
+    previewThread.stopThread (2000);
+}
+
+// --------------------------------------------------------------------------- state
 
 juce::File StemPromptProcessor::getSourceFile() const
 {
@@ -46,6 +60,104 @@ void StemPromptProcessor::setResultFile (const juce::File& f)
     state.setProperty (ids::result, f.getFullPathName(), nullptr);
 }
 
+AppSettings StemPromptProcessor::getSettings() const
+{
+    const juce::ScopedLock sl (settingsLock);
+    return settings;
+}
+
+void StemPromptProcessor::applySettings (const AppSettings& s)
+{
+    {
+        const juce::ScopedLock sl (settingsLock);
+        settings = s;
+    }
+    s.save();
+    jobRunner.setSettings (s);
+}
+
+// --------------------------------------------------------------------------- prepare
+
+void StemPromptProcessor::prepareSource (const juce::File& f)
+{
+    const int generation = ++prepareGeneration;
+    const auto cfg = getSettings();
+    const auto path = f.getFullPathName();
+
+    runInBackground ([this, generation, cfg, path]
+    {
+        auto superseded = [this, generation]
+        {
+            return shuttingDown.load() || prepareGeneration.load() != generation;
+        };
+
+        // If the server is still starting (or needs starting), wait for it so
+        // the clip is separating as soon as the model is loaded.
+        if (! ServerControl::waitUntilReady (cfg, nullptr, superseded, true).ok || superseded())
+            return;
+
+        BackendClient client (cfg.serverUrl());
+
+        juce::String previous;
+        {
+            const juce::ScopedLock sl (prepareLock);
+            previous = std::exchange (lastPrepareId, {});
+        }
+        if (previous.isNotEmpty())
+            client.del ("/jobs/" + previous);  // no-op if it already finished
+
+        auto body = std::make_unique<juce::DynamicObject>();
+        body->setProperty ("source_path", path);
+        auto r = client.post ("/prepare", juce::var (body.release()), 3000);
+        if (r.ok())
+        {
+            const juce::ScopedLock sl (prepareLock);
+            lastPrepareId = r.json.getProperty ("id", "").toString();
+        }
+    });
+}
+
+// --------------------------------------------------------------------------- preview
+
+bool StemPromptProcessor::startPreview (const juce::File& f)
+{
+    stopPreview();
+    std::unique_ptr<juce::AudioFormatReader> reader (previewFormats.createReaderFor (f));
+    if (reader == nullptr)
+        return false;
+
+    const auto fileRate = reader->sampleRate;
+    previewChannels = (int) reader->numChannels;
+    auto source = std::make_unique<juce::AudioFormatReaderSource> (reader.release(), true);
+    // Read-ahead on a background thread: no disk access on the audio thread.
+    // Passing the file's rate makes the transport resample to the host rate.
+    transport.setSource (source.get(), 32768, &previewThread, fileRate, 2);
+    previewSource = std::move (source);
+    transport.setPosition (0.0);
+    transport.start();
+    return true;
+}
+
+void StemPromptProcessor::stopPreview()
+{
+    transport.stop();
+    transport.setSource (nullptr);
+    previewSource.reset();
+}
+
+// --------------------------------------------------------------------------- audio
+
+void StemPromptProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
+{
+    previewBuffer.setSize (2, juce::jmax (samplesPerBlock, 512));
+    transport.prepareToPlay (samplesPerBlock, sampleRate);
+}
+
+void StemPromptProcessor::releaseResources()
+{
+    transport.releaseResources();
+}
+
 bool StemPromptProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
 {
     const auto& out = layouts.getMainOutputChannelSet();
@@ -59,6 +171,33 @@ void StemPromptProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
     // Pass-through: input buffers are already the output buffers.
     for (auto ch = getTotalNumInputChannels(); ch < getTotalNumOutputChannels(); ++ch)
         buffer.clear (ch, 0, buffer.getNumSamples());
+
+    if (! transport.isPlaying())
+        return;
+
+    // Mix the preview on top of whatever passes through (silence when FL is stopped).
+    const int outChannels = buffer.getNumChannels();
+    const bool monoFile = previewChannels.load() == 1;
+    for (int start = 0; start < buffer.getNumSamples();)
+    {
+        const int n = juce::jmin (buffer.getNumSamples() - start, previewBuffer.getNumSamples());
+        juce::AudioSourceChannelInfo info (&previewBuffer, 0, n);
+        transport.getNextAudioBlock (info);
+        if (monoFile)
+            previewBuffer.copyFrom (1, 0, previewBuffer, 0, 0, n);
+
+        if (outChannels == 1)
+        {
+            buffer.addFrom (0, start, previewBuffer, 0, 0, n, 0.5f);
+            buffer.addFrom (0, start, previewBuffer, 1, 0, n, 0.5f);
+        }
+        else
+        {
+            for (int ch = 0; ch < juce::jmin (outChannels, 2); ++ch)
+                buffer.addFrom (ch, start, previewBuffer, ch, 0, n);
+        }
+        start += n;
+    }
 }
 
 juce::AudioProcessorEditor* StemPromptProcessor::createEditor()
@@ -68,7 +207,6 @@ juce::AudioProcessorEditor* StemPromptProcessor::createEditor()
 
 void StemPromptProcessor::getStateInformation (juce::MemoryBlock& dest)
 {
-    state.setProperty (ids::server, jobRunner.getServerUrl(), nullptr);
     if (auto xml = state.createXml())
         copyXmlToBinary (*xml, dest);
 }
@@ -79,11 +217,7 @@ void StemPromptProcessor::setStateInformation (const void* data, int size)
     {
         auto tree = juce::ValueTree::fromXml (*xml);
         if (tree.hasType (state.getType()))
-        {
             state.copyPropertiesFrom (tree, nullptr);
-            if (state.hasProperty (ids::server))
-                jobRunner.setServerUrl (state.getProperty (ids::server).toString());
-        }
     }
 }
 

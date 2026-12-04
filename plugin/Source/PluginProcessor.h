@@ -1,18 +1,21 @@
 #pragma once
 
 #include <juce_audio_processors/juce_audio_processors.h>
+#include <juce_audio_utils/juce_audio_utils.h>
 #include "JobRunner.h"
+#include "AppSettings.h"
 
-// Audio is passed through untouched: StemPrompt is a utility that lives in a
-// mixer slot. All the work happens offline in the Python server; the processor
-// just owns the job and the state FL saves with the project.
+// Input audio passes through untouched: StemPrompt is a utility that lives in a
+// mixer slot. Separation happens offline in the Python server. The processor
+// owns the job, machine-wide settings, the per-project state FL saves with the
+// project, and a preview player that mixes a result into the slot's output.
 class StemPromptProcessor : public juce::AudioProcessor
 {
 public:
     StemPromptProcessor();
-    ~StemPromptProcessor() override = default;
+    ~StemPromptProcessor() override;
 
-    // Persistent UI state (saved in the .flp)
+    // ---- per-project state (saved in the .flp)
     juce::File getSourceFile() const;
     void setSourceFile (const juce::File&);
     juce::String getPrompt() const;
@@ -20,15 +23,29 @@ public:
     juce::File getResultFile() const;
     void setResultFile (const juce::File&);
 
+    // ---- machine-wide settings
+    AppSettings getSettings() const;
+    void applySettings (const AppSettings&);  // saves and updates the job runner
+
     JobRunner& getJobRunner() noexcept { return jobRunner; }
+
+    // Tell the server to start separating a newly dropped clip right away.
+    // Cancels the pre-separation of the previously dropped clip, if still running.
+    void prepareSource (const juce::File&);
 
     // Short-lived HTTP side tasks (prepare-on-drop, health checks). Owned here,
     // not detached, so the host can't unload the plugin while one is running.
     void runInBackground (std::function<void()> fn) { backgroundPool.addJob (std::move (fn)); }
+    bool isShuttingDown() const noexcept { return shuttingDown.load(); }
 
-    // AudioProcessor
-    void prepareToPlay (double, int) override {}
-    void releaseResources() override {}
+    // ---- preview playback (message thread)
+    bool startPreview (const juce::File&);
+    void stopPreview();
+    bool isPreviewing() const { return transport.isPlaying(); }
+
+    // ---- AudioProcessor
+    void prepareToPlay (double sampleRate, int samplesPerBlock) override;
+    void releaseResources() override;
     bool isBusesLayoutSupported (const BusesLayout&) const override;
     void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
 
@@ -52,7 +69,24 @@ public:
 private:
     juce::ValueTree state { "StemPrompt" };
     JobRunner jobRunner;
-    juce::ThreadPool backgroundPool { 1 };  // destroyed first: waits for its jobs
+
+    mutable juce::CriticalSection settingsLock;
+    AppSettings settings;
+
+    juce::CriticalSection prepareLock;
+    juce::String lastPrepareId;
+    std::atomic<int> prepareGeneration { 0 };
+
+    // Preview player
+    juce::AudioFormatManager previewFormats;
+    juce::TimeSliceThread previewThread { "StemPrompt preview" };
+    juce::AudioTransportSource transport;
+    std::unique_ptr<juce::AudioFormatReaderSource> previewSource;
+    juce::AudioBuffer<float> previewBuffer;
+    std::atomic<int> previewChannels { 0 };
+
+    std::atomic<bool> shuttingDown { false };
+    juce::ThreadPool backgroundPool { 2 };  // last member: destroyed first, waits for its jobs
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (StemPromptProcessor)
 };

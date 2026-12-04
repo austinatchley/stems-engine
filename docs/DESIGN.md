@@ -64,12 +64,26 @@ plugin shows `detail` as-is, so messages are written for musicians.
 
 | Method | Path | Body | Returns |
 |---|---|---|---|
-| GET | `/health` | – | `{status, version, stems[], stem_model, text_model, output_dir, queued, device, gpu, vram_gb, cuda, profile}` |
+| GET | `/health` | – | `{status: loading\|ok\|error, stage, error, version, pid, device, backend, gpu, vram_gb, profile, gpu_hint}`; when ok also `stems[], stem_model, text_model, output_dir, queued` |
 | POST | `/prepare` | `{source_path}` | 202 + Job (`kind: "prepare"`). Pre-separates stems; duplicates merged |
 | POST | `/plan` | `{prompt}` | Plan dict incl. `summary` (dry run, no audio) |
 | POST | `/jobs` | `{source_path, prompt, output_dir?}` | 202 + Job |
 | GET | `/jobs/{id}` | – | Job |
 | DELETE | `/jobs/{id}` | – | Job (cancel requested) |
+| POST | `/shutdown` | – | 202; the server exits (used by the plugin's Settings panel) |
+
+**Startup.** The server binds its port first and loads the model in a
+background thread. `/health` answers right away with `status: "loading"` and
+a `stage` such as "Loading htdemucs_ft (first run downloads it)". Every other
+endpoint returns 503 until the status is `ok`. A failed load sets
+`status: "error"` with the message, and the server keeps running so the
+plugin can show it.
+
+**`stemprompt-server --detach`** starts the server in the background (no
+console window on Windows, its own session elsewhere, log written to
+`--log-file`). It returns once the server is listening and does nothing if a
+server is already running on that port. `launcher.py` never imports torch, so
+this takes a second or two. The detached server outlives the plugin and FL.
 
 `Job = {id, status, stage, progress, error, result_path, plan_summary, ...}`
 `status ∈ queued | running | done | error | cancelled`
@@ -175,6 +189,13 @@ objects. The last 100 finished jobs are kept in memory and older ones are
 pruned. There is no persistence: a server restart forgets jobs, but cached
 stems stay on disk.
 
+### 4.4b Cancellation
+
+Every progress report doubles as a cancellation point
+(`engine._cancellable`). Demucs reports once per chunk, so Cancel stops a
+running separation within a second or two even on CPU. Partial results are
+never cached.
+
 ### 4.5 GPU performance
 
 The server runs on NVIDIA (CUDA), AMD (ROCm; ROCm builds of PyTorch use the
@@ -226,10 +247,16 @@ Not done yet:
 
 | Thread | Does | Never does |
 |---|---|---|
-| Audio | `processBlock`: pass-through | locks, HTTP, allocation |
-| Message (UI) | editor, `JobRunner::start/cancel`, reads `getStatus()` | blocking HTTP |
-| Processor `ThreadPool` (1) | fire-and-forget `/prepare` on drop, `/health` for the footer | touch components (results go back through `callAsync` + `SafePointer`) |
-| `JobRunner` | health → submit → poll every 250 ms → DELETE on cancel | touch components |
+| Audio | `processBlock`: pass-through, plus mixing in the preview player | locks, HTTP, allocation, disk I/O |
+| Message (UI) | editor, settings panel, `JobRunner::start/cancel`, preview start/stop | blocking HTTP |
+| Processor `ThreadPool` (2) | `/prepare` on drop (waits for the server if it's starting), `/health` for the footer, `/plan` preview, start/stop from Settings | touch components (results go back through `callAsync` + `SafePointer`) |
+| `JobRunner` | ensure server (launch if allowed, wait through loading) → submit → poll every 250 ms → DELETE on cancel | touch components |
+| Preview `TimeSliceThread` | read-ahead for the preview file | – |
+
+On unload, the processor sets `shuttingDown` and every background wait
+checks it. The thread pool is the last member, so it's destroyed first and
+waits for its jobs, which means the host can't unload the DLL under a
+running task.
 
 `JobRunner` keeps `JobStatus` behind a `CriticalSection` and calls
 `sendChangeMessage()`, which JUCE delivers asynchronously on the message
@@ -242,7 +269,9 @@ picks up the current status.
 - `ClipView(source)`: `FileDragAndDropTarget` for wav/aif/flac/ogg/mp3, with
   an `AudioThumbnail` waveform so you can confirm the right clip went in.
   A drop immediately sends `POST /prepare`.
-- Prompt `TextEditor`: Enter submits.
+- Prompt `TextEditor`: Enter submits. 350 ms after you stop typing, it calls
+  `POST /plan` and shows "Will keep: …" (or why the prompt can't be read),
+  so you see the interpretation before running anything.
 - `Separate` / `Cancel` button.
 - "Interpreted as: …" label: the server's `plan_summary`, so you can see how
   the prompt was read.
@@ -250,12 +279,51 @@ picks up the current status.
 - `ClipView(result)`: `mouseDrag` →
   `DragAndDropContainer::performExternalDragDropOfFiles`, plus a "Show in
   folder" button.
-- Footer: server device, GPU name, VRAM and model, or "Server offline".
+- **Play/Stop**: previews the result through the plugin's own output. The
+  file is read ahead on a background thread, resampled to the host rate, and
+  mixed on top of the slot's audio (which is silence when FL is stopped).
+  FL's "smart disable" can stop the plugin processing when it has no input; turn it off for
+  this slot if preview is silent.
+- Footer: server state, polled every second while starting and every 10 s
+  once ready. It shows "Server starting: <stage>", "GPU (ROCm): AMD Radeon RX
+  6650 XT (8 GB) | htdemucs_ft", "CPU mode (8 threads) | htdemucs", or
+  "Server not set up: open Settings".
+- **Settings panel** (overlay):
+  - Python path, with Browse and Detect. Detect looks for
+    `~/stems-engine/backend/.venv-rocm|.venv-cuda|.venv-cpu|.venv` and the
+    community ROCm venv.
+  - Quality, CPU threads, port, and "start the server automatically".
+  - Start/restart, Stop and Open log buttons.
+  - It opens by itself on first run, when no Python is set.
+
+### 5.2b Server lifecycle from the plugin
+
+1. **Opening the plugin** checks `/health`. If nothing answers and auto-start
+   is on, it runs `<python> -m stemprompt.server --detach --port P --quality
+   Q [--threads N] --log-file <log>` through `juce::ChildProcess` (Windows:
+   `CREATE_NO_WINDOW`). The model then loads while you pick a clip.
+2. **Pressing Separate** goes through `ServerControl::waitUntilReady`: it
+   launches the server if needed (once), then shows "Server starting: …"
+   until ready. Load failures come back with the server's message.
+3. **Several plugin instances** share one server. A second launch sees the
+   port answering and does nothing.
+4. **The server keeps running** after FL closes, so the model stays warm for
+   next time. Stop it from Settings.
+
+Machine-wide settings (`AppSettings`, a JUCE `PropertiesFile`) are stored at:
+- Windows: `%APPDATA%\StemPrompt\StemPrompt.settings`
+- macOS: `~/Library/Application Support/StemPrompt/`
+- Linux: `~/.config/StemPrompt/`
+
+The server log goes to `%LOCALAPPDATA%\StemPrompt\server.log` on Windows,
+`~/Library/Logs/StemPrompt/server.log` on macOS, or
+`~/.cache/stemprompt/server.log` on Linux.
 
 ### 5.3 State saved in the .flp
 
-A `ValueTree` holding `sourcePath`, `prompt`, `resultPath` and `serverUrl`,
-saved through `get/setStateInformation`. Audio isn't stored: the paths point
+A `ValueTree` holding `sourcePath`, `prompt` and `resultPath`, saved through
+`get/setStateInformation`. Server settings are machine-wide, not per project
+(§5.2b). Audio isn't stored: the paths point
 at files on disk.
 
 ## 6. FL Studio specifics and caveats
@@ -301,21 +369,36 @@ cmake --build build --config Release
 #   to C:\Program Files\Common Files\VST3, then rescan plugins in FL
 ```
 
-Headless check against a running server:
+After installing the plugin, open it in FL: Settings opens on first run.
+Pick the venv's `python.exe` (or click Detect) and click "Start / restart
+server". From then on, opening the plugin starts the server automatically.
+
+Headless check of the plugin's job and server-control code:
 ```bash
 cmake -B build -DSTEMPROMPT_BUILD_SMOKE_TEST=ON && cmake --build build --target stemprompt_smoke
+# against a running server on 47800:
 build/stemprompt_smoke_artefacts/Release/stemprompt_smoke loop.wav "drums without the kick"
+# or let it launch one, like the plugin does:
+build/stemprompt_smoke_artefacts/Release/stemprompt_smoke loop.wav "drums" 47800 path/to/venv/python
 ```
+UI work without real models: `stemprompt-server --dev-fake-separators`
+(hidden flag) serves sine-wave stand-ins instantly.
 
 ## 8. Next steps (in rough priority order)
 
-1. Test drag-in and drag-out inside FL on Windows (§6). Benchmark the
-   presets on your GPU and adjust `auto_profile`'s thresholds to match.
+1. Test inside FL on Windows:
+   - drag in and out (§6)
+   - auto-start (no console window should appear)
+   - preview playback, including the smart-disable caveat
+
+   Then benchmark the presets on real hardware and adjust `auto_profile`'s
+   thresholds to match.
 2. Exercise the AudioSep adapter end-to-end, then add a SAM Audio adapter and
    compare them on real material.
-3. Auto-start the server from the plugin (`juce::ChildProcess`) when
-   `/health` fails, with the Python path set in a settings panel.
-4. Preview playback inside the plugin, to audition a result before dragging it.
-5. LLM planner fallback for prompts the rules can't parse. Show its plan
+3. LLM planner fallback for prompts the rules can't parse. Show its plan
    before running.
-6. `POST /plan` live preview while typing, debounced.
+4. A/B preview: toggle between the source and the result at the same
+   position.
+
+Done: server auto-start and settings panel (§5.2b), preview playback, live
+prompt preview, and mid-job cancellation (§4.4b).

@@ -36,7 +36,10 @@ target_sources(StemPrompt PRIVATE
     Source/PluginEditor.cpp
     Source/BackendClient.cpp
     Source/JobRunner.cpp
-    Source/ClipView.cpp)
+    Source/ClipView.cpp
+    Source/AppSettings.cpp
+    Source/ServerControl.cpp
+    Source/SettingsPanel.cpp)
 
 target_compile_definitions(StemPrompt PUBLIC
     JUCE_WEB_BROWSER=0
@@ -65,9 +68,10 @@ option(STEMPROMPT_BUILD_SMOKE_TEST "Build the headless backend smoke test" OFF)
 if(STEMPROMPT_BUILD_SMOKE_TEST)
     juce_add_console_app(stemprompt_smoke PRODUCT_NAME "stemprompt_smoke")
     target_sources(stemprompt_smoke PRIVATE
-        tools/smoke_test.cpp Source/JobRunner.cpp Source/BackendClient.cpp)
+        tools/smoke_test.cpp Source/JobRunner.cpp Source/BackendClient.cpp
+        Source/AppSettings.cpp Source/ServerControl.cpp)
     target_compile_definitions(stemprompt_smoke PRIVATE JUCE_USE_CURL=1 JUCE_WEB_BROWSER=0)
-    target_link_libraries(stemprompt_smoke PRIVATE juce::juce_events
+    target_link_libraries(stemprompt_smoke PRIVATE juce::juce_events juce::juce_data_structures
         PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
     if(UNIX AND NOT APPLE)
         target_link_libraries(stemprompt_smoke PRIVATE CURL::libcurl)

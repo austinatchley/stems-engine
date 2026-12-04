@@ -6,6 +6,8 @@ namespace
     const juce::Colour textDim  { 0xff8a939e };
     const juce::Colour errorCol { 0xffff6b6b };
     const juce::Colour accent   { 0xffff9f1c };
+
+    constexpr int timerHz = 4;
 }
 
 StemPromptEditor::StemPromptEditor (StemPromptProcessor& p)
@@ -17,11 +19,14 @@ StemPromptEditor::StemPromptEditor (StemPromptProcessor& p)
     title.setColour (juce::Label::textColourId, accent);
     addAndMakeVisible (title);
 
+    settingsButton.onClick = [this] { showSettings (! settingsPanel.isVisible()); };
+    addAndMakeVisible (settingsButton);
+
     sourceView.onFileDropped = [this] (const juce::File& f)
     {
         processor.setSourceFile (f);
+        processor.prepareSource (f);  // server starts separating while you type
         statusLabel.setText ({}, juce::dontSendNotification);
-        prepareInBackground (f);
     };
     sourceView.setFile (processor.getSourceFile());
     addAndMakeVisible (sourceView);
@@ -30,8 +35,16 @@ StemPromptEditor::StemPromptEditor (StemPromptProcessor& p)
                                       textDim);
     promptBox.setText (processor.getPrompt(), false);
     promptBox.setFont (juce::FontOptions (15.0f));
-    promptBox.onTextChange = [this] { processor.setPrompt (promptBox.getText()); };
-    promptBox.onReturnKey  = [this] { if (! processor.getJobRunner().getStatus().isBusy()) startOrCancel(); };
+    promptBox.onTextChange = [this]
+    {
+        processor.setPrompt (promptBox.getText());
+        schedulePlanPreview();
+    };
+    promptBox.onReturnKey = [this]
+    {
+        if (! processor.getJobRunner().getStatus().isBusy())
+            startOrCancel();
+    };
     addAndMakeVisible (promptBox);
 
     runButton.onClick = [this] { startOrCancel(); };
@@ -49,6 +62,16 @@ StemPromptEditor::StemPromptEditor (StemPromptProcessor& p)
     resultView.setFile (processor.getResultFile());
     addAndMakeVisible (resultView);
 
+    playButton.onClick = [this]
+    {
+        if (processor.isPreviewing())
+            processor.stopPreview();
+        else if (! processor.startPreview (resultView.getFile()))
+            statusLabel.setText ("Can't play that file.", juce::dontSendNotification);
+        timerCallback();
+    };
+    addAndMakeVisible (playButton);
+
     revealButton.onClick = [this]
     {
         auto f = resultView.getFile();
@@ -59,15 +82,25 @@ StemPromptEditor::StemPromptEditor (StemPromptProcessor& p)
 
     serverLabel.setFont (juce::FontOptions (12.0f));
     serverLabel.setColour (juce::Label::textColourId, textDim);
+    serverLabel.setText ("Checking server...", juce::dontSendNotification);
     addAndMakeVisible (serverLabel);
-    checkServer();
+
+    settingsPanel.onClose = [this] { showSettings (false); };
+    addChildComponent (settingsPanel);
 
     processor.getJobRunner().addChangeListener (this);
     refreshFromStatus();
 
+    // Opening the plugin starts the server (if configured), so the model is
+    // loading while you pick a clip.
+    checkServer (true);
+    if (! processor.getSettings().canLaunch())
+        showSettings (true);  // first run: point straight at the setup
+
+    startTimerHz (timerHz);
     setResizable (true, true);
-    setResizeLimits (420, 360, 1200, 900);
-    setSize (560, 420);
+    setResizeLimits (480, 400, 1200, 900);
+    setSize (580, 460);
 }
 
 StemPromptEditor::~StemPromptEditor()
@@ -75,50 +108,96 @@ StemPromptEditor::~StemPromptEditor()
     processor.getJobRunner().removeChangeListener (this);
 }
 
-// Fire-and-forget: ask the server to start Demucs on the clip right away, so
-// by the time the prompt is typed the stems are (usually) already cached.
-void StemPromptEditor::prepareInBackground (const juce::File& f)
+void StemPromptEditor::showSettings (bool show)
 {
-    if (! ClipView::isSupportedAudioFile (f))
-        return;
-    const auto url = processor.getJobRunner().getServerUrl();
-    const auto path = f.getFullPathName();
-    processor.runInBackground ([url, path]
-    {
-        auto body = std::make_unique<juce::DynamicObject>();
-        body->setProperty ("source_path", path);
-        BackendClient (url).post ("/prepare", juce::var (body.release()), 1500);
-    });
-    checkServer();
+    if (show)
+        settingsPanel.refreshFromSettings();
+    settingsPanel.setVisible (show);
+    settingsButton.setButtonText (show ? "Close" : "Settings");
+    if (show)
+        settingsPanel.toFront (true);
+    else
+        checkServer();
 }
 
-void StemPromptEditor::checkServer()
+// ----------------------------------------------------------------- server status
+
+void StemPromptEditor::timerCallback()
 {
+    const bool playing = processor.isPreviewing();
+    playButton.setButtonText (playing ? "Stop" : "Play");
+    playButton.setEnabled (playing || resultView.getFile().existsAsFile());
+
+    // Poll quickly while the server is starting, slowly once it's ready.
+    ++ticks;
+    if (ticks % (serverReady ? timerHz * 10 : timerHz) == 0)
+        checkServer();
+}
+
+void StemPromptEditor::checkServer (bool launchIfNeeded)
+{
+    if (healthInFlight)
+        return;
+    healthInFlight = true;
+
     juce::Component::SafePointer<StemPromptEditor> safe (this);
-    const auto url = processor.getJobRunner().getServerUrl();
-    processor.runInBackground ([safe, url]
+    const auto cfg = processor.getSettings();
+    processor.runInBackground ([safe, cfg, launchIfNeeded]
     {
-        auto r = BackendClient (url).get ("/health", 1500);
-        juce::MessageManager::callAsync ([safe, r]
+        auto h = ServerControl::checkHealth (cfg);
+        if (! h.reachable && launchIfNeeded && cfg.autoStart && cfg.canLaunch())
         {
-            if (safe != nullptr)
-                safe->showServerInfo (r);
+            juce::MessageManager::callAsync ([safe]
+            {
+                if (safe != nullptr)
+                    safe->serverLabel.setText ("Starting server...", juce::dontSendNotification);
+            });
+            ServerControl::launch (cfg);
+            h = ServerControl::checkHealth (cfg);
+        }
+        juce::MessageManager::callAsync ([safe, h]
+        {
+            if (safe == nullptr)
+                return;
+            safe->healthInFlight = false;
+            safe->showServerInfo (h);
         });
     });
 }
 
-void StemPromptEditor::showServerInfo (const BackendClient::Response& r)
+void StemPromptEditor::showServerInfo (const ServerControl::Health& h)
 {
-    if (! r.ok())
+    const bool wasReady = serverReady;
+    serverReady = h.ready();
+
+    if (! h.reachable)
     {
+        const auto cfg = processor.getSettings();
         serverLabel.setColour (juce::Label::textColourId, errorCol);
-        serverLabel.setText ("Server offline: run stemprompt-server", juce::dontSendNotification);
+        serverLabel.setText (cfg.canLaunch() ? "Server not running: start it in Settings"
+                                             : "Server not set up: open Settings",
+                             juce::dontSendNotification);
         return;
     }
-    const auto& j = r.json;
+    if (h.status == "loading")
+    {
+        serverLabel.setColour (juce::Label::textColourId, accent);
+        serverLabel.setText ("Server starting: " + h.stage, juce::dontSendNotification);
+        return;
+    }
+    if (h.status == "error")
+    {
+        serverLabel.setColour (juce::Label::textColourId, errorCol);
+        serverLabel.setText ("Server failed to start: see Settings > Open log",
+                             juce::dontSendNotification);
+        serverLabel.setTooltip (h.error);
+        return;
+    }
+
+    const auto& j = h.json;
     const auto device = j.getProperty ("device", "?").toString();
-    const auto model = j.getProperty ("profile", {}).getProperty ("model", "").toString();
     const auto backend = j.getProperty ("backend", device).toString();
+    const auto model = j.getProperty ("profile", {}).getProperty ("model", "").toString();
     juce::String text;
     if (device.startsWith ("cuda") || device == "mps")
     {
@@ -133,7 +212,6 @@ void StemPromptEditor::showServerInfo (const BackendClient::Response& r)
         text << "CPU mode";
         if (const auto threads = (int) j.getProperty ("cpu_threads", 0); threads > 0)
             text << " (" << threads << " threads)";
-        // The server sets gpu_hint when a GPU is present but unusable.
         const bool gpuIdle = j.getProperty ("gpu_hint", {}).isString();
         if (gpuIdle)
             text << ": GPU not set up, see docs";
@@ -142,7 +220,65 @@ void StemPromptEditor::showServerInfo (const BackendClient::Response& r)
     if (model.isNotEmpty())
         text << "  |  " << model;
     serverLabel.setText (text, juce::dontSendNotification);
+
+    if (! wasReady && promptBox.getText().trim().isNotEmpty())
+        schedulePlanPreview();  // the server just came up: interpret what's typed
 }
+
+// ----------------------------------------------------------------- live prompt preview
+
+void StemPromptEditor::schedulePlanPreview()
+{
+    const int generation = ++planGeneration;
+    juce::Component::SafePointer<StemPromptEditor> safe (this);
+    juce::Timer::callAfterDelay (350, [safe, generation]  // debounce typing
+    {
+        if (safe != nullptr && safe->planGeneration == generation)
+            safe->requestPlanPreview (generation);
+    });
+}
+
+void StemPromptEditor::requestPlanPreview (int generation)
+{
+    const auto prompt = promptBox.getText().trim();
+    if (prompt.isEmpty())
+    {
+        interpretation.setText ({}, juce::dontSendNotification);
+        return;
+    }
+    if (! serverReady || processor.getJobRunner().getStatus().isBusy())
+        return;
+
+    juce::Component::SafePointer<StemPromptEditor> safe (this);
+    const auto url = processor.getSettings().serverUrl();
+    processor.runInBackground ([safe, url, prompt, generation]
+    {
+        auto body = std::make_unique<juce::DynamicObject>();
+        body->setProperty ("prompt", prompt);
+        auto r = BackendClient (url).post ("/plan", juce::var (body.release()), 1500);
+        juce::MessageManager::callAsync ([safe, r, generation]
+        {
+            if (safe == nullptr || safe->planGeneration != generation)
+                return;  // user kept typing
+            auto& label = safe->interpretation;
+            if (r.ok())
+            {
+                juce::String text = "Will " + r.json.getProperty ("summary", "").toString();
+                if ((bool) r.json.getProperty ("needs_text_model", false))
+                    text << "  (needs a text model)";
+                label.setColour (juce::Label::textColourId, textDim);
+                label.setText (text, juce::dontSendNotification);
+            }
+            else if (r.status == 400)
+            {
+                label.setColour (juce::Label::textColourId, errorCol);
+                label.setText (r.error, juce::dontSendNotification);
+            }
+        });
+    });
+}
+
+// ----------------------------------------------------------------- jobs
 
 void StemPromptEditor::startOrCancel()
 {
@@ -168,6 +304,7 @@ void StemPromptEditor::startOrCancel()
         promptBox.grabKeyboardFocus();
         return;
     }
+    processor.stopPreview();
     runner.start (source, prompt);
 }
 
@@ -190,16 +327,20 @@ void StemPromptEditor::refreshFromStatus()
                                            : s.progress;
 
     if (s.planSummary.isNotEmpty())
+    {
+        interpretation.setColour (juce::Label::textColourId, textDim);
         interpretation.setText ("Interpreted as: " + s.planSummary, juce::dontSendNotification);
+    }
 
     statusLabel.setColour (juce::Label::textColourId,
                            s.state == State::error ? errorCol : juce::Colours::white);
     switch (s.state)
     {
-        case State::idle:       statusLabel.setText ({}, juce::dontSendNotification); break;
-        case State::error:      statusLabel.setText (s.error, juce::dontSendNotification); checkServer(); break;
-        case State::done:       statusLabel.setText ("Done. Drag the result into FL.", juce::dontSendNotification); break;
-        default:                statusLabel.setText (s.stage, juce::dontSendNotification); break;
+        case State::idle:  statusLabel.setText ({}, juce::dontSendNotification); break;
+        case State::error: statusLabel.setText (s.error, juce::dontSendNotification); checkServer(); break;
+        case State::done:  statusLabel.setText ("Done. Press Play, or drag the result into FL.",
+                                                juce::dontSendNotification); break;
+        default:           statusLabel.setText (s.stage, juce::dontSendNotification); break;
     }
 
     if (s.state == State::done && s.resultFile.existsAsFile()
@@ -211,6 +352,8 @@ void StemPromptEditor::refreshFromStatus()
     revealButton.setEnabled (resultView.getFile().existsAsFile());
 }
 
+// ----------------------------------------------------------------- layout
+
 void StemPromptEditor::paint (juce::Graphics& g)
 {
     g.fillAll (windowBg);
@@ -218,12 +361,16 @@ void StemPromptEditor::paint (juce::Graphics& g)
 
 void StemPromptEditor::resized()
 {
+    settingsPanel.setBounds (getLocalBounds().withTrimmedTop (44));
+
     auto r = getLocalBounds().reduced (14);
 
-    title.setBounds (r.removeFromTop (26));
+    auto top = r.removeFromTop (26);
+    settingsButton.setBounds (top.removeFromRight (90));
+    title.setBounds (top);
     r.removeFromTop (6);
 
-    const int clipH = juce::jmax (80, (r.getHeight() - 150) / 2);
+    const int clipH = juce::jmax (80, (r.getHeight() - 160) / 2);
     sourceView.setBounds (r.removeFromTop (clipH));
     r.removeFromTop (10);
 
@@ -238,10 +385,13 @@ void StemPromptEditor::resized()
     statusLabel.setBounds (r.removeFromTop (22));
     r.removeFromTop (6);
 
-    auto bottom = r.removeFromBottom (28);
-    revealButton.setBounds (bottom.removeFromRight (130));
-    bottom.removeFromRight (8);
-    serverLabel.setBounds (bottom);
+    auto footer = r.removeFromBottom (18);
+    serverLabel.setBounds (footer);
+    r.removeFromBottom (6);
+
+    auto buttons = r.removeFromBottom (28);
+    playButton.setBounds (buttons.removeFromLeft (80));
+    revealButton.setBounds (buttons.removeFromRight (130));
     r.removeFromBottom (6);
     resultView.setBounds (r);
 }

@@ -11,9 +11,14 @@ Drag a clip into the plugin, type `drums without the kick`, drag one WAV back ou
 Quick start:
 
 ```bash
-cd backend && pip install -e ".[demucs,dev]" && stemprompt-server
-cd plugin && cmake -B build && cmake --build build --config Release
+cd backend && python -m venv .venv && . .venv/bin/activate   # Windows: .venv\Scripts\activate
+pip install -e ".[demucs,dev]"       # AMD GPU on Windows: follow docs/AMD_ROCM_WINDOWS.md instead
+cd ../plugin && cmake -B build && cmake --build build --config Release
 ```
+
+Then open the plugin in your DAW. Settings opens on first run: click
+**Detect** to find the venv's Python, then **Start server**. After that, the
+plugin starts the server by itself.
 
 Example prompts: `vocals`, `drums and bass`, `instrumental`, `no vocals and bass`,
 `everything without drums plus vocals`, `drums minus the hi-hats` (needs a text model),

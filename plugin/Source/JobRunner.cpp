@@ -1,4 +1,5 @@
 #include "JobRunner.h"
+#include "ServerControl.h"
 
 JobRunner::JobRunner() : juce::Thread ("StemPrompt job") {}
 
@@ -7,16 +8,16 @@ JobRunner::~JobRunner()
     stopThread (4000);
 }
 
-void JobRunner::setServerUrl (const juce::String& url)
+void JobRunner::setSettings (const AppSettings& s)
 {
     const juce::ScopedLock sl (lock);
-    serverUrl = url;
+    settings = s;
 }
 
-juce::String JobRunner::getServerUrl() const
+AppSettings JobRunner::getSettings() const
 {
     const juce::ScopedLock sl (lock);
-    return serverUrl;
+    return settings;
 }
 
 bool JobRunner::start (const juce::File& source, const juce::String& prompt)
@@ -96,7 +97,8 @@ void JobRunner::run()
         prompt = pendingPrompt;
     }
 
-    BackendClient client (getServerUrl());
+    const auto cfg = getSettings();
+    BackendClient client (cfg.serverUrl());
     auto fail = [this] (const juce::String& msg)
     {
         JobStatus s;
@@ -105,8 +107,29 @@ void JobRunner::run()
         setStatus (s);
     };
 
-    if (auto h = client.get ("/health"); ! h.ok())
-        return fail (h.error);
+    // Starts the server if needed and waits through model loading, showing
+    // "Server starting: ..." in the plugin meanwhile.
+    auto ready = ServerControl::waitUntilReady (
+        cfg,
+        [this] (const juce::String& stage)
+        {
+            JobStatus s;
+            s.state = JobStatus::State::connecting;
+            s.stage = stage;
+            setStatus (s);
+        },
+        [this] { return threadShouldExit(); },
+        true);
+
+    if (threadShouldExit())
+    {
+        JobStatus s;
+        s.state = JobStatus::State::cancelled;
+        s.stage = "Cancelled";
+        return setStatus (s);
+    }
+    if (! ready.ok)
+        return fail (ready.message);
 
     auto body = std::make_unique<juce::DynamicObject>();
     body->setProperty ("source_path", source.getFullPathName());

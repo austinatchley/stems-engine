@@ -2,6 +2,7 @@
 
 #include <juce_events/juce_events.h>
 #include "BackendClient.h"
+#include "AppSettings.h"
 
 struct JobStatus
 {
@@ -31,8 +32,8 @@ public:
     JobRunner();
     ~JobRunner() override;
 
-    void setServerUrl (const juce::String& url);
-    juce::String getServerUrl() const;
+    void setSettings (const AppSettings&);
+    AppSettings getSettings() const;
 
     // Message thread. Returns false if a job is already running.
     bool start (const juce::File& source, const juce::String& prompt);
@@ -47,7 +48,7 @@ private:
 
     mutable juce::CriticalSection lock;
     JobStatus status;
-    juce::String serverUrl { "http://127.0.0.1:47800" };
+    AppSettings settings;
     juce::File pendingSource;
     juce::String pendingPrompt;
 

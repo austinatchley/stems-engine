@@ -164,6 +164,17 @@ Report the `device`, `gpu` and `profile` fields, the `check_gpu.py` timings,
 and the time for one real song (`seconds` in the finished job's JSON) back
 to the user.
 
+## 5b. Connect the plugin
+
+Once the plugin is built and installed:
+1. Open StemPrompt in FL. Settings opens on first run.
+2. Click **Detect**. It finds `...\stems-engine\backend\.venv-rocm\Scripts\python.exe`.
+   Otherwise, Browse to that file.
+3. Click **Start / restart server**.
+
+The footer should then read `GPU (ROCm): AMD Radeon RX 6650 XT ...`. Stop
+any server you started by hand first, or use a different port.
+
 ## 6. Fallback: CPU mode (always works)
 
 Use this if both routes fail:

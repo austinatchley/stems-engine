@@ -140,3 +140,23 @@ def test_user_jobs_jump_ahead_of_prepares(tmp_path, mix_file):
             break
         time.sleep(0.02)
     assert [k for k, _ in order] == ["prepare", "run", "prepare"]
+
+
+def test_cancel_interrupts_running_separation(tmp_path, mix_file):
+    """Cancellation must take effect between chunks, not only between stages."""
+    from stemprompt.engine import Cancelled
+
+    chunks_done = []
+
+    class Chunky(FakeStemSep):
+        def separate(self, audio, sr, progress=None):
+            for i in range(10):
+                chunks_done.append(i)
+                progress and progress((i + 1) / 10)
+            return super().separate(audio, sr)
+
+    eng = Engine(Chunky(), None, tmp_path / "c", tmp_path / "o")
+    with pytest.raises(Cancelled):
+        eng.run(mix_file, "drums", cancelled=lambda: len(chunks_done) >= 3)
+    assert len(chunks_done) == 3
+    assert not eng.has_cached_stems(mix_file)  # partial work is never cached

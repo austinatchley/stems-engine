@@ -23,6 +23,19 @@ from .separators import QuerySeparator, SeparatorUnavailable, StemSeparator
 StageProgress = Callable[[str, float], None]  # (stage label, overall 0..1)
 
 
+def _cancellable(progress: StageProgress | None, cancelled: Callable[[], bool]) -> StageProgress:
+    """Every progress report doubles as a cancellation point. Separators report
+    progress per chunk, so Cancelled raised here stops a running Demucs/query
+    pass within one chunk (a second or two on CPU) instead of at the next stage."""
+    inner = progress or (lambda stage, p: None)
+
+    def report(stage: str, p: float) -> None:
+        if cancelled():
+            raise Cancelled()
+        inner(stage, p)
+    return report
+
+
 class Cancelled(Exception):
     pass
 
@@ -126,7 +139,7 @@ class Engine:
                 cancelled: Callable[[], bool] = lambda: False) -> None:
         """Speculatively separate a clip as soon as it is dropped, so the real
         job (submitted once the prompt is typed) only has to combine stems."""
-        report = progress or (lambda stage, p: None)
+        report = _cancellable(progress, cancelled)
         source = Path(source)
         if self.stem_sep is None or not source.is_file():
             return
@@ -143,7 +156,7 @@ class Engine:
             progress: StageProgress | None = None,
             cancelled: Callable[[], bool] = lambda: False,
             output_dir: Path | None = None) -> EngineResult:
-        report = progress or (lambda stage, p: None)
+        report = _cancellable(progress, cancelled)
 
         def check():
             if cancelled():

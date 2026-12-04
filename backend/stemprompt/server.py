@@ -1,18 +1,25 @@
 """Local HTTP API used by the plugin. Binds to 127.0.0.1 only.
 
-    GET    /health            -> server, model and GPU info
+    GET    /health            -> status (loading | ok | error), model and GPU info
     POST   /prepare           {"source_path"} -> 202 job (pre-separate stems on drop)
     POST   /plan              {"prompt"} -> interpretation, no audio processed
     POST   /jobs              {"source_path", "prompt", "output_dir"?} -> 202 job
     GET    /jobs/{id}         -> job status/progress/result_path
     DELETE /jobs/{id}         -> request cancellation
+    POST   /shutdown          -> stop the server (used by the plugin's settings panel)
+
+Startup order: the port is bound first and the model loads in a background
+thread, so /health answers within a second or two with status "loading".
+Everything else returns 503 until the model is ready.
 """
 
 from __future__ import annotations
 
 import argparse
 import os
+import threading
 from pathlib import Path
+from typing import Callable
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
@@ -50,35 +57,74 @@ def default_dirs() -> tuple[Path, Path]:
     return out, cache
 
 
-def create_app(engine: Engine, info: dict | None = None) -> FastAPI:
+class Runtime:
+    """What the API serves from. Starts empty ("loading") and becomes ready
+    once the model has loaded, or "error" if loading failed."""
+
+    def __init__(self) -> None:
+        self.status = "loading"
+        self.stage = "Starting"
+        self.error: str | None = None
+        self.engine: Engine | None = None
+        self.jobs: JobManager | None = None
+        self.info: dict = {}
+        self.on_shutdown: Callable[[], None] | None = None
+
+    def ready(self, engine: Engine, info: dict | None = None) -> None:
+        self.info.update(info or {})
+        self.jobs = JobManager(engine)
+        self.engine = engine
+        self.status, self.stage = "ok", "Ready"
+
+    def fail(self, message: str) -> None:
+        self.status, self.stage, self.error = "error", "Failed to start", message
+
+
+def create_app(engine: Engine | None = None, info: dict | None = None,
+               runtime: Runtime | None = None) -> FastAPI:
     app = FastAPI(title="StemPrompt", version=__version__)
-    jobs = JobManager(engine)
-    info = info or {}
+    rt = runtime or Runtime()
+    if engine is not None:
+        rt.ready(engine, info)
+    app.state.runtime = rt
+
+    def need_ready() -> tuple[Engine, JobManager]:
+        if rt.status == "error":
+            raise HTTPException(503, f"Server failed to start: {rt.error}")
+        if rt.status != "ok":
+            raise HTTPException(503, f"Server is still starting ({rt.stage}). Try again in a moment.")
+        return rt.engine, rt.jobs
 
     @app.get("/health")
     def health():
-        return {"status": "ok", "version": __version__,
-                "stems": list(engine.available_stems),
-                "stem_model": engine.stem_sep.name if engine.stem_sep else None,
-                "text_model": engine.query_sep.name if engine.query_sep else None,
-                "output_dir": str(engine.output_dir),
-                "queued": jobs.queue_depth(), **info}
+        base = {"status": rt.status, "stage": rt.stage, "error": rt.error,
+                "version": __version__, "pid": os.getpid(), **rt.info}
+        if rt.status == "ok":
+            eng = rt.engine
+            base.update(stems=list(eng.available_stems),
+                        stem_model=eng.stem_sep.name if eng.stem_sep else None,
+                        text_model=eng.query_sep.name if eng.query_sep else None,
+                        output_dir=str(eng.output_dir), queued=rt.jobs.queue_depth())
+        return base
 
     @app.post("/prepare", status_code=202)
     def prepare(req: PrepareRequest):
+        _, jobs = need_ready()
         if not Path(req.source_path).is_file():
             raise HTTPException(400, f"Source file not found: {req.source_path}")
         return jobs.prepare(req.source_path).to_dict()
 
     @app.post("/plan")
     def plan(req: PlanRequest):
+        eng, _ = need_ready()
         try:
-            return engine.plan(req.prompt).to_dict()
+            return eng.plan(req.prompt).to_dict()
         except PlanError as e:
             raise HTTPException(400, str(e))
 
     @app.post("/jobs", status_code=202)
     def submit(req: JobRequest):
+        _, jobs = need_ready()
         if not Path(req.source_path).is_file():
             raise HTTPException(400, f"Source file not found: {req.source_path}")
         try:
@@ -89,6 +135,7 @@ def create_app(engine: Engine, info: dict | None = None) -> FastAPI:
 
     @app.get("/jobs/{job_id}")
     def get_job(job_id: str):
+        _, jobs = need_ready()
         job = jobs.get(job_id)
         if not job:
             raise HTTPException(404, "Unknown job")
@@ -96,21 +143,31 @@ def create_app(engine: Engine, info: dict | None = None) -> FastAPI:
 
     @app.delete("/jobs/{job_id}")
     def cancel_job(job_id: str):
+        _, jobs = need_ready()
         job = jobs.cancel(job_id)
         if not job:
             raise HTTPException(404, "Unknown job")
         return job.to_dict()
 
+    @app.post("/shutdown", status_code=202)
+    def shutdown():
+        if rt.on_shutdown is None:
+            raise HTTPException(501, "Shutdown not available in this mode")
+        rt.on_shutdown()
+        return {"status": "stopping"}
+
     return app
 
 
-def main(argv: list[str] | None = None) -> None:
+# --------------------------------------------------------------------------- CLI
+
+def build_parser() -> argparse.ArgumentParser:
     out_default, cache_default = default_dirs()
     p = argparse.ArgumentParser(prog="stemprompt-server")
     p.add_argument("--port", type=int, default=DEFAULT_PORT)
     p.add_argument("--device", default="auto", help="auto | cuda | mps | cpu")
     p.add_argument("--quality", choices=["auto", "fast", "balanced", "best"], default="auto",
-                   help="auto = balanced on NVIDIA GPUs with >=6 GB VRAM, fast otherwise")
+                   help="auto = balanced on GPUs with >=6 GB VRAM, fast otherwise")
     p.add_argument("--model", default=None,
                    help="Override the Demucs model (htdemucs, htdemucs_ft, htdemucs_6s, ...)")
     p.add_argument("--shifts", type=int, default=None, help="Override Demucs shifts")
@@ -123,14 +180,34 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--audiosep-root", default=None, help="Path to AudioSep git clone")
     p.add_argument("--output-dir", type=Path, default=out_default)
     p.add_argument("--cache-dir", type=Path, default=cache_default)
-    args = p.parse_args(argv)
+    p.add_argument("--detach", action="store_true",
+                   help="Start the server in the background (no console) and return once "
+                        "it is listening. No-op if a server is already running on --port.")
+    p.add_argument("--log-file", type=Path, default=None,
+                   help="With --detach: where the background server writes its log")
+    # Development only: stand-in separators, no torch/model needed.
+    p.add_argument("--dev-fake-separators", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--dev-fake-delay", type=float, default=0.0, help=argparse.SUPPRESS)
+    return p
+
+
+def load_engine(args, set_stage: Callable[[str], None]) -> tuple[Engine, dict]:
+    if args.dev_fake_separators:
+        import time
+        from .testing import FakeQuerySep, FakeStemSep
+        set_stage("Loading fake model")
+        time.sleep(min(2.0, args.dev_fake_delay * 10))  # lets tests observe "loading"
+        return (Engine(FakeStemSep(args.dev_fake_delay), FakeQuerySep(),
+                       args.cache_dir, args.output_dir),
+                {"device": "cpu", "backend": "cpu", "profile": {"model": "fake"}})
 
     from . import gpu
     from .separators.demucs_sep import DemucsSeparator
 
+    set_stage("Checking hardware")
     hint = gpu.cuda_install_hint()
     if hint:
-        print(f"[stemprompt] WARNING: {hint}")
+        print(f"[stemprompt] WARNING: {hint}", flush=True)
     gpu.set_cpu_threads(args.threads)
     device = gpu.pick_device(args.device)
     gpu.configure_torch(device)
@@ -140,34 +217,72 @@ def main(argv: list[str] | None = None) -> None:
                           args.shifts if args.shifts is not None else profile.shifts,
                           profile.overlap,
                           args.segment if args.segment is not None else profile.segment)
-    print(f"[stemprompt] device: {dinfo}")
-    print(f"[stemprompt] demucs profile: {profile}")
+    print(f"[stemprompt] device: {dinfo}", flush=True)
+    print(f"[stemprompt] demucs profile: {profile}", flush=True)
 
     try:
+        set_stage(f"Loading {profile.model} (first run downloads it)")
         stem_sep = DemucsSeparator.from_profile(profile, device)
         if device != "cpu" and not args.no_warmup:
-            print(f"[stemprompt] warmed up in {stem_sep.warmup():.1f}s")
+            set_stage("Warming up GPU")
+            print(f"[stemprompt] warmed up in {stem_sep.warmup():.1f}s", flush=True)
     except SeparatorUnavailable as e:
         stem_sep = None
-        print(f"[stemprompt] WARNING: {e}")
+        print(f"[stemprompt] WARNING: {e}", flush=True)
     except Exception as e:
-        # Most likely the first-run weight download (dl.fbaipublicfiles.com) failed.
-        raise SystemExit(f"[stemprompt] Could not load Demucs model '{profile.model}': {e}\n"
-                         "The first run downloads the weights (htdemucs ~80 MB, "
-                         "htdemucs_ft ~320 MB); check your connection or pass --model.")
+        raise RuntimeError(
+            f"Could not load Demucs model '{profile.model}': {e}. The first run downloads "
+            "the weights (htdemucs ~80 MB, htdemucs_ft ~320 MB); check your connection "
+            "or pass --model.") from e
 
     query_sep = None
     if args.text_backend == "audiosep":
         from .separators.audiosep_sep import AudioSepSeparator
         if not args.audiosep_root:
-            p.error("--text-backend audiosep requires --audiosep-root")
+            raise RuntimeError("--text-backend audiosep requires --audiosep-root")
+        set_stage("Loading AudioSep")
         query_sep = AudioSepSeparator(args.audiosep_root, device)
-        print(f"[stemprompt] text queries: audiosep on {query_sep.device}")
+        print(f"[stemprompt] text queries: audiosep on {query_sep.device}", flush=True)
 
     engine = Engine(stem_sep, query_sep, args.cache_dir, args.output_dir)
+    return engine, {**dinfo, "profile": profile.to_dict(), "gpu_hint": hint}
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = build_parser().parse_args(argv)
+
+    from . import launcher
+    if args.detach:
+        raise SystemExit(launcher.detach(argv, args.port, args.log_file))
+    if launcher.port_in_use(args.port):
+        raise SystemExit(f"[stemprompt] Port {args.port} is already in use: a server is "
+                         "probably already running. Use --port to start another one.")
+
     import uvicorn
-    info = {**dinfo, "profile": profile.to_dict(), "gpu_hint": hint}
-    uvicorn.run(create_app(engine, info), host="127.0.0.1", port=args.port, log_level="info")
+
+    rt = Runtime()
+    app = create_app(runtime=rt)
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=args.port,
+                                           log_level="info"))
+
+    def request_exit():
+        server.should_exit = True
+    rt.on_shutdown = request_exit
+
+    def set_stage(stage: str):
+        rt.stage = stage
+
+    def load():
+        try:
+            engine, info = load_engine(args, set_stage)
+            rt.ready(engine, info)
+            print("[stemprompt] ready", flush=True)
+        except Exception as e:
+            rt.fail(str(e))
+            print(f"[stemprompt] ERROR: {e}", flush=True)
+
+    threading.Thread(target=load, name="stemprompt-loader", daemon=True).start()
+    server.run()
 
 
 if __name__ == "__main__":

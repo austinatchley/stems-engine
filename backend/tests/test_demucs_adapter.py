@@ -56,3 +56,12 @@ def test_oom_falls_back_and_model_returns(sep, monkeypatch):
     assert calls == [("cuda", None), ("cuda", 3.9), ("cuda", 1.95)]
     assert out["vocals"].shape == (2, 44100)
     assert moved[-1] == "cuda"  # model moved back to the GPU for the next job
+
+
+def test_progress_reports_real_chunks(sep):
+    seen = []
+    sep.separate(np.zeros((2, 44100 * 10), np.float32), 44100, seen.append)
+    assert seen == sorted(seen), "progress must not go backwards"
+    middle = [p for p in seen if 0.05 < p < 0.9]
+    assert len(middle) >= 2, f"expected per-chunk updates, got {seen}"
+    assert seen[-1] == 1.0

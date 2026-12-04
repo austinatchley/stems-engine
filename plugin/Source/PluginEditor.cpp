@@ -118,18 +118,26 @@ void StemPromptEditor::showServerInfo (const BackendClient::Response& r)
     const auto& j = r.json;
     const auto device = j.getProperty ("device", "?").toString();
     const auto model = j.getProperty ("profile", {}).getProperty ("model", "").toString();
+    const auto backend = j.getProperty ("backend", device).toString();
     juce::String text;
     if (device.startsWith ("cuda") || device == "mps")
     {
-        text << "GPU: " << j.getProperty ("gpu", device).toString();
+        text << (backend == "rocm" ? "GPU (ROCm): " : "GPU: ")
+             << j.getProperty ("gpu", device).toString();
         if (j.hasProperty ("vram_gb"))
             text << " (" << j.getProperty ("vram_gb", 0).toString() << " GB)";
         serverLabel.setColour (juce::Label::textColourId, textDim);
     }
     else
     {
-        text << "CPU only (slow): see docs to enable your GPU";
-        serverLabel.setColour (juce::Label::textColourId, accent);
+        text << "CPU mode";
+        if (const auto threads = (int) j.getProperty ("cpu_threads", 0); threads > 0)
+            text << " (" << threads << " threads)";
+        // The server sets gpu_hint when a GPU is present but unusable.
+        const bool gpuIdle = j.getProperty ("gpu_hint", {}).isString();
+        if (gpuIdle)
+            text << ": GPU not set up, see docs";
+        serverLabel.setColour (juce::Label::textColourId, gpuIdle ? accent : textDim);
     }
     if (model.isNotEmpty())
         text << "  |  " << model;

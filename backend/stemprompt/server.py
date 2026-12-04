@@ -117,6 +117,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--segment", type=float, default=None,
                    help="Demucs chunk length in seconds; lower = less VRAM")
     p.add_argument("--no-warmup", action="store_true")
+    p.add_argument("--threads", type=int, default=None,
+                   help="CPU threads for torch (default: torch's choice, usually all physical cores)")
     p.add_argument("--text-backend", choices=["none", "audiosep"], default="none")
     p.add_argument("--audiosep-root", default=None, help="Path to AudioSep git clone")
     p.add_argument("--output-dir", type=Path, default=out_default)
@@ -126,8 +128,10 @@ def main(argv: list[str] | None = None) -> None:
     from . import gpu
     from .separators.demucs_sep import DemucsSeparator
 
-    if hint := gpu.cuda_install_hint():
+    hint = gpu.cuda_install_hint()
+    if hint:
         print(f"[stemprompt] WARNING: {hint}")
+    gpu.set_cpu_threads(args.threads)
     device = gpu.pick_device(args.device)
     gpu.configure_torch(device)
     dinfo = gpu.device_info(device)
@@ -162,7 +166,7 @@ def main(argv: list[str] | None = None) -> None:
 
     engine = Engine(stem_sep, query_sep, args.cache_dir, args.output_dir)
     import uvicorn
-    info = {**dinfo, "profile": profile.to_dict()}
+    info = {**dinfo, "profile": profile.to_dict(), "gpu_hint": hint}
     uvicorn.run(create_app(engine, info), host="127.0.0.1", port=args.port, log_level="info")
 
 

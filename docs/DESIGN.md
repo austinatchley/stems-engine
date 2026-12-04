@@ -177,8 +177,11 @@ stems stay on disk.
 
 ### 4.5 GPU performance
 
-The design assumes most users have an NVIDIA GPU. Everything still works on
-CPU, and Apple Silicon uses MPS.
+The server runs on NVIDIA (CUDA), AMD (ROCm; ROCm builds of PyTorch use the
+same `torch.cuda` API, so no separate code path), Apple Silicon (MPS) or CPU.
+For AMD RX 6000-series cards on Windows, see
+[AMD_ROCM_WINDOWS.md](AMD_ROCM_WINDOWS.md). Run `backend/scripts/check_gpu.py`
+to confirm any GPU actually runs the Demucs code path.
 
 | Technique | Where | Effect |
 |---|---|---|
@@ -191,8 +194,15 @@ CPU, and Apple Silicon uses MPS.
 | `torch.inference_mode` | both adapters | No autograd bookkeeping |
 | Batched channels | AudioSep, unchunked | L/R processed in one forward pass instead of two |
 | **Out-of-memory ladder** | `gpu.run_with_oom_fallback` | On CUDA OOM: retry with ½ then ¼ segment length, then CPU. The plugin shows the fallback in its status line. Matters because other GPU-heavy plugins in the project share VRAM |
+| ROCm specifics | `gpu.configure_torch` | `cudnn.benchmark` off on ROCm: it makes MIOpen search kernels exhaustively for every new input length, which can take minutes |
+| Real progress | `_chunk_progress` | Demucs ≥ 4.1 reports each finished chunk; the bar moves steadily instead of sitting at 5 % for a minute on CPU |
+| CPU threads | `--threads` | Defaults to torch's choice (usually all physical cores); lower it to leave room for FL |
 | Small-GPU guard | `auto_profile` | < 4 GB VRAM → 4 s segments from the start |
+| AMD check | `gpu.amd_hint` | AMD GPU present but torch can't use it → the server logs a pointer to the ROCm guide, and the plugin footer shows "CPU mode: GPU not set up" |
 | CUDA install check | `gpu.cuda_install_hint` | Plain `pip install torch` on Windows installs the **CPU-only** build. If `nvidia-smi` exists but torch can't see CUDA, the server prints the exact reinstall command |
+
+Measured in CI (4 CPU cores, full-size htdemucs architecture): a 30 s
+stereo clip in ~9.5 s, so ~1 min per 3-minute song on CPU with `fast`.
 
 Rough expectations for a 3-minute stereo song on a recent mid-range NVIDIA
 GPU (from published Demucs numbers, not measured here): `fast` ≈ 3–6 s,

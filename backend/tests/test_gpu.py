@@ -56,3 +56,18 @@ def test_cpu_has_no_retries():
     with pytest.raises(FakeOOM):
         gpu.run_with_oom_fallback(fn, "cpu", None)
     assert len(calls) == 1
+
+
+def test_device_info_cpu_has_backend():
+    info = gpu.device_info("cpu")
+    assert info["backend"] == "cpu"
+
+
+def test_amd_hint_only_when_amd_present(monkeypatch):
+    monkeypatch.setattr(gpu, "detect_gpu_vendors", lambda: {"amd"})
+    torch = gpu.torch_or_none()
+    if torch is not None and torch.cuda.is_available():
+        pytest.skip("GPU usable here")
+    assert "AMD_ROCM_WINDOWS" in gpu.amd_hint()
+    monkeypatch.setattr(gpu, "detect_gpu_vendors", lambda: set())
+    assert gpu.amd_hint() is None

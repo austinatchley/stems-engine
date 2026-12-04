@@ -6,6 +6,7 @@ Drag a clip into the plugin, type `drums without the kick`, drag one WAV back ou
 - `backend/`: Python server (FastAPI, Demucs, optional AudioSep for free-text queries)
 - `plugin/`: JUCE 8 VST3 / Standalone
 - `docs/DESIGN.md`: low-level design, API, threading, FL Studio caveats
+- `docs/AMD_ROCM_WINDOWS.md`: running on an AMD GPU (RX 6000 series) on Windows
 
 Quick start:
 

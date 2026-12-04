@@ -11,12 +11,24 @@ GPU notes:
 
 from __future__ import annotations
 
+import inspect
+import math
 import time
 
 import numpy as np
 
 from .. import gpu
 from .base import ProgressFn, SeparatorUnavailable
+
+def _supports_callback() -> bool:
+    try:
+        from demucs.apply import apply_model
+        return "callback" in inspect.signature(apply_model).parameters
+    except Exception:
+        return False
+
+
+_SUPPORTS_CALLBACK = _supports_callback()
 
 # Back-compat re-export (older imports used demucs_sep.pick_device).
 pick_device = gpu.pick_device
@@ -63,6 +75,21 @@ class DemucsSeparator:
         return gpu.run_with_oom_fallback(attempt, self.device, self.segment,
                                          on_fallback=self.on_fallback)
 
+    def _chunk_progress(self, length: int, segment: float | None, progress: ProgressFn):
+        """Real progress from Demucs' per-chunk callback (demucs >= 4.1).
+        Matters most on CPU, where a song takes about a minute."""
+        subs = list(getattr(self._model, "models", [self._model]))
+        seg_s = float(segment or getattr(subs[0], "segment", 7.8))
+        stride = max(1, int((1 - self.overlap) * seg_s * self._model.samplerate))
+        total = max(1, len(subs) * self.shifts * math.ceil(length / stride))
+        done = [0]
+
+        def cb(d: dict) -> None:
+            if d.get("state") == "end":
+                done[0] += 1
+                progress(0.05 + 0.85 * min(1.0, done[0] / total))
+        return cb
+
     def _separate_on(self, audio: np.ndarray, sr: int, device: str,
                      segment: float | None, progress: ProgressFn | None):
         import torch
@@ -91,6 +118,8 @@ class DemucsSeparator:
                           overlap=self.overlap, progress=False)
             if segment:
                 kwargs["segment"] = segment
+            if progress and _SUPPORTS_CALLBACK:
+                kwargs["callback"] = self._chunk_progress(wav.shape[-1], segment, progress)
             out = apply_model(model, wav[None], **kwargs)[0]  # (stems, mch, t)
             out = out.to(device) * std + mean
             if progress:

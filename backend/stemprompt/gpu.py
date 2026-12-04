@@ -40,6 +40,57 @@ def pick_device(requested: str = "auto") -> str:
     return "cpu"
 
 
+def is_rocm() -> bool:
+    torch = torch_or_none()
+    return bool(torch is not None and getattr(torch.version, "hip", None))
+
+
+def detect_gpu_vendors() -> set[str]:
+    """Best-effort, torch-free: which GPU vendors are physically present."""
+    import subprocess
+    import sys
+    names = ""
+    try:
+        if sys.platform == "win32":
+            names = subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 "(Get-CimInstance Win32_VideoController).Name"],
+                capture_output=True, text=True, timeout=5).stdout
+        elif sys.platform.startswith("linux"):
+            from pathlib import Path
+            ids = {p.read_text().strip() for p in Path("/sys/class/drm").glob("card*/device/vendor")}
+            names = " ".join({"0x10de": "nvidia", "0x1002": "amd radeon"}.get(i, "") for i in ids)
+    except Exception:
+        return set()
+    low = names.lower()
+    return {v for v, keys in {"nvidia": ("nvidia", "geforce", "rtx"),
+                              "amd": ("amd", "radeon")}.items()
+            if any(k in low for k in keys)}
+
+
+AMD_DOC = "docs/AMD_ROCM_WINDOWS.md"
+
+
+def amd_hint() -> str | None:
+    """AMD GPU present but torch can't use it -> point at the ROCm guide."""
+    torch = torch_or_none()
+    if torch is not None and torch.cuda.is_available():
+        return None
+    if "amd" not in detect_gpu_vendors():
+        return None
+    return (f"AMD GPU detected but this torch build can't use it, so running on CPU. "
+            f"To enable it, see {AMD_DOC}.")
+
+
+def set_cpu_threads(n: int | None) -> int:
+    torch = torch_or_none()
+    if torch is None:
+        return 0
+    if n:
+        torch.set_num_threads(n)
+    return torch.get_num_threads()
+
+
 def cuda_install_hint() -> str | None:
     """Detects the most common setup mistake: an NVIDIA GPU is present but the
     installed torch is the CPU-only build (the default `pip install torch` on
@@ -47,7 +98,7 @@ def cuda_install_hint() -> str | None:
     torch = torch_or_none()
     has_nvidia = shutil.which("nvidia-smi") is not None
     if not has_nvidia:
-        return None
+        return amd_hint()
     if torch is not None and torch.cuda.is_available():
         return None
     built = getattr(getattr(torch, "version", None), "cuda", None) if torch else None
@@ -67,7 +118,9 @@ def configure_torch(device: str) -> None:
         return
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
-    torch.backends.cudnn.benchmark = True
+    # On ROCm, benchmark mode makes MIOpen run an exhaustive kernel search for
+    # every new input shape, which can take minutes. NVIDIA only.
+    torch.backends.cudnn.benchmark = not is_rocm()
 
 
 def device_info(device: str) -> dict:
@@ -78,9 +131,12 @@ def device_info(device: str) -> dict:
         idx = torch.device(device).index or 0
         props = torch.cuda.get_device_properties(idx)
         info.update(gpu=props.name, vram_gb=round(props.total_memory / 2**30, 1),
-                    cuda=torch.version.cuda)
+                    backend="rocm" if is_rocm() else "cuda",
+                    rocm=getattr(torch.version, "hip", None), cuda=torch.version.cuda)
     elif device == "mps":
-        info.update(gpu="Apple Silicon (MPS)")
+        info.update(gpu="Apple Silicon (MPS)", backend="mps")
+    else:
+        info.update(backend="cpu", cpu_threads=torch.get_num_threads() if torch else None)
     return info
 
 

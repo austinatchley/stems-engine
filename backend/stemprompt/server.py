@@ -183,6 +183,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--detach", action="store_true",
                    help="Start the server in the background (no console) and return once "
                         "it is listening. No-op if a server is already running on --port.")
+    p.add_argument("--register", action="store_true",
+                   help="Record this Python/venv so the plugin can start the server by "
+                        "itself, then exit. Also done automatically on every server start.")
     p.add_argument("--log-file", type=Path, default=None,
                    help="With --detach: where the background server writes its log")
     # Development only: stand-in separators, no torch/model needed.
@@ -251,7 +254,11 @@ def load_engine(args, set_stage: Callable[[str], None]) -> tuple[Engine, dict]:
 def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
 
-    from . import launcher
+    from . import launcher, registration
+    if args.register:
+        registration.register()
+        return
+    registration.register(quiet=True)  # keep the plugin pointed at this install
     if args.detach:
         raise SystemExit(launcher.detach(argv, args.port, args.log_file))
     if launcher.port_in_use(args.port):

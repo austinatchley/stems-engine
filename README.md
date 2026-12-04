@@ -16,9 +16,13 @@ pip install -e ".[demucs,dev]"       # AMD GPU on Windows: follow docs/AMD_ROCM_
 cd ../plugin && cmake -B build && cmake --build build --config Release
 ```
 
-Then open the plugin in your DAW. Settings opens on first run: click
-**Detect** to find the venv's Python, then **Start server**. After that, the
-plugin starts the server by itself.
+Then register the backend once (from the same venv) and open the plugin:
+
+```bash
+stemprompt-server --register   # tells the plugin where Python is; nothing to set in the plugin
+```
+
+The plugin starts the server by itself from then on.
 
 Example prompts: `vocals`, `drums and bass`, `instrumental`, `no vocals and bass`,
 `everything without drums plus vocals`, `drums minus the hi-hats` (needs a text model),

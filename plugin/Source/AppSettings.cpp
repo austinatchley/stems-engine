@@ -32,25 +32,49 @@ juce::File AppSettings::logFile()
    #endif
 }
 
+juce::File AppSettings::configDir()
+{
+    return fileOptions().getDefaultFile().getParentDirectory();
+}
+
+juce::File AppSettings::registrationFile()
+{
+    return configDir().getChildFile ("server.json");  // see backend/stemprompt/registration.py
+}
+
+juce::File AppSettings::resolvePython (juce::String* source)
+{
+    const auto reg = juce::JSON::parse (registrationFile());
+    if (auto py = juce::File (reg.getProperty ("python", "").toString()); py.existsAsFile())
+    {
+        if (source != nullptr) *source = "registered";
+        return py;
+    }
+    if (auto py = detectPython(); py.existsAsFile())
+    {
+        if (source != nullptr) *source = "found";
+        return py;
+    }
+    if (source != nullptr) *source = {};
+    return {};
+}
+
 AppSettings AppSettings::load()
 {
     juce::PropertiesFile pf (fileOptions());
     AppSettings s;
-    s.python    = juce::File (pf.getValue ("python", {}));
+    s.python    = resolvePython (&s.pythonSource);
     s.quality   = pf.getValue ("quality", "auto");
     s.threads   = pf.getIntValue ("threads", 0);
     s.port      = pf.getIntValue ("port", 47800);
     s.autoStart = pf.getBoolValue ("autoStart", true);
-
-    if (s.python.getFullPathName().isEmpty() || ! s.python.existsAsFile())
-        s.python = detectPython();
     return s;
 }
 
 void AppSettings::save() const
 {
     juce::PropertiesFile pf (fileOptions());
-    pf.setValue ("python", python.getFullPathName());
+    pf.removeValue ("python");  // older versions stored it; now resolved from server.json
     pf.setValue ("quality", quality);
     pf.setValue ("threads", threads);
     pf.setValue ("port", port);

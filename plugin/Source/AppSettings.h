@@ -2,12 +2,17 @@
 
 #include <juce_core/juce_core.h>
 
-// Machine-wide settings, shared by every StemPrompt instance and project
-// (Python path, server options). Stored in the user's app-data folder.
-// Per-project state (clip, prompt, result) lives in the processor instead.
+// Machine-wide settings, shared by every StemPrompt instance and project.
+// Stored in the user's app-data folder. Per-project state (clip, prompt,
+// result) lives in the processor instead.
+//
+// The Python to launch is never configured here: the backend registers itself
+// (server.json, written by `stemprompt-server --register` and on every server
+// start), and `python` is resolved from that on each use.
 struct AppSettings
 {
-    juce::File python;               // venv python that has stemprompt installed
+    juce::File python;               // resolved, not saved: see resolvePython()
+    juce::String pythonSource;       // "registered" | "found" | "" (for display)
     juce::String quality { "auto" }; // auto | fast | balanced | best
     int threads = 0;                 // 0 = server default
     int port = 47800;
@@ -22,12 +27,17 @@ struct AppSettings
     static AppSettings load();
     void save() const;
 
-    // Looks for the venvs the setup docs create (.venv-rocm, .venv-cpu, ...).
+    // Folder holding the plugin's settings and the backend's server.json.
+    static juce::File configDir();
+    static juce::File registrationFile();
+
+    // 1. server.json written by the backend; 2. the venvs the setup docs create.
+    static juce::File resolvePython (juce::String* source = nullptr);
     static juce::File detectPython();
 
     bool operator== (const AppSettings& o) const
     {
-        return python == o.python && quality == o.quality && threads == o.threads
+        return quality == o.quality && threads == o.threads
             && port == o.port && autoStart == o.autoStart;
     }
     bool operator!= (const AppSettings& o) const { return ! (*this == o); }

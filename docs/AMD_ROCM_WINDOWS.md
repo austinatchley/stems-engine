@@ -115,6 +115,17 @@ Verify torch is still the ROCm build:
 python -c "import torch, demucs; print(torch.__version__, torch.version.hip, torch.cuda.is_available())"
 ```
 
+### 3b. Register the backend with the plugin
+
+```powershell
+stemprompt-server --register
+```
+This records this venv's Python in `%APPDATA%\StemPrompt\server.json`. The
+plugin reads that file to start the server by itself, so nobody ever enters a
+path in the plugin. Expected output: `registered ...\.venv-rocm\Scripts\python.exe`.
+Every later server start refreshes the file automatically. If you switch to
+another venv (e.g. the CPU fallback), run `--register` from that venv.
+
 ## 4. Acceptance test (no model download needed)
 
 ```powershell
@@ -166,14 +177,11 @@ to the user.
 
 ## 5b. Connect the plugin
 
-Once the plugin is built and installed:
-1. Open StemPrompt in FL. Settings opens on first run.
-2. Click **Detect**. It finds `...\stems-engine\backend\.venv-rocm\Scripts\python.exe`.
-   Otherwise, Browse to that file.
-3. Click **Start / restart server**.
-
-The footer should then read `GPU (ROCm): AMD Radeon RX 6650 XT ...`. Stop
-any server you started by hand first, or use a different port.
+Nothing to configure. After step 3b, opening StemPrompt in FL starts the
+server by itself, and the footer goes from "Server starting: …" to
+`GPU (ROCm): AMD Radeon RX 6650 XT ... | htdemucs_ft`. Settings → Backend
+shows the registered Python. (A server you started by hand in step 5 is
+simply reused.)
 
 ## 6. Fallback: CPU mode (always works)
 
@@ -181,7 +189,9 @@ Use this if both routes fail:
 1. Make a separate venv (`py -3.12 -m venv .venv-cpu`).
 2. `pip install torch torchaudio` (plain PyPI on Windows is the CPU build).
 3. `pip install -e ".[demucs,dev]"`.
-4. `stemprompt-server` then auto-selects the `fast` preset on CPU.
+4. `stemprompt-server --register`, so the plugin uses this venv.
+5. `stemprompt-server` (or just open the plugin) then auto-selects the
+   `fast` preset on CPU.
 
 Measured here: the full-size Demucs network separates a 30 s stereo clip in
 ~9.5 s on 4 CPU cores, so expect roughly 1 minute per 3-minute song with

@@ -62,8 +62,15 @@ void StemPromptProcessor::setResultFile (const juce::File& f)
 
 AppSettings StemPromptProcessor::getSettings() const
 {
-    const juce::ScopedLock sl (settingsLock);
-    return settings;
+    AppSettings s;
+    {
+        const juce::ScopedLock sl (settingsLock);
+        s = settings;
+    }
+    // Re-resolved each time (a small file read), so installing or
+    // re-registering the backend is picked up without reloading the plugin.
+    s.python = AppSettings::resolvePython (&s.pythonSource);
+    return s;
 }
 
 void StemPromptProcessor::applySettings (const AppSettings& s)
@@ -73,7 +80,7 @@ void StemPromptProcessor::applySettings (const AppSettings& s)
         settings = s;
     }
     s.save();
-    jobRunner.setSettings (s);
+    jobRunner.setSettings (getSettings());
 }
 
 // --------------------------------------------------------------------------- prepare

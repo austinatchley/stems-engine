@@ -94,8 +94,6 @@ StemPromptEditor::StemPromptEditor (StemPromptProcessor& p)
     // Opening the plugin starts the server (if configured), so the model is
     // loading while you pick a clip.
     checkServer (true);
-    if (! processor.getSettings().canLaunch())
-        showSettings (true);  // first run: point straight at the setup
 
     startTimerHz (timerHz);
     setResizable (true, true);
@@ -175,7 +173,7 @@ void StemPromptEditor::showServerInfo (const ServerControl::Health& h)
         const auto cfg = processor.getSettings();
         serverLabel.setColour (juce::Label::textColourId, errorCol);
         serverLabel.setText (cfg.canLaunch() ? "Server not running: start it in Settings"
-                                             : "Server not set up: open Settings",
+                                             : "Backend not installed: see Settings",
                              juce::dontSendNotification);
         return;
     }

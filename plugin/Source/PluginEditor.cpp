@@ -285,8 +285,14 @@ void StemPromptEditor::requestPlanPreview (int generation)
         interpretation.setText ({}, juce::dontSendNotification);
         return;
     }
-    if (! serverReady || processor.getJobRunner().getStatus().isBusy())
+    if (! serverReady)
+        return;  // showServerInfo re-asks when the server comes up
+    if (processor.getJobRunner().getStatus().isBusy())
+    {
+        planCheckPending = true;  // re-asked when the job ends (refreshFromStatus)
         return;
+    }
+    planCheckPending = false;
 
     juce::Component::SafePointer<StemPromptEditor> safe (this);
     const auto url = processor.getSettings().serverUrl();
@@ -373,6 +379,13 @@ void StemPromptEditor::refreshFromStatus()
 
     runButton.setButtonText (s.isBusy() ? "Cancel" : "Separate");
     updateRunButton();
+    if (! s.isBusy() && planCheckPending)
+    {
+        // The prompt was edited during the job, when /plan isn't asked. Until
+        // the answer arrives, Separate stays on and the server still validates.
+        planCheckPending = false;
+        schedulePlanPreview();
+    }
     sourceView.setEnabled (! s.isBusy());
 
     // -1 makes the JUCE progress bar show an indeterminate spinner. A failed or

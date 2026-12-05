@@ -45,6 +45,11 @@ backend/
       base.py                    StemSeparator / QuerySeparator protocols
       demucs_sep.py              Demucs adapter
       audiosep_sep.py            AudioSep adapter (text queries)
+    registration.py              server.json: tells the plugin which Python to run
+    testing.py                   fake separators for tests and --dev-fake-separators
+  scripts/
+    check_gpu.py                 GPU vs CPU timing check
+    eval_separation.py           SDR against real stems, every kept-stem combination
   tests/                         pytest; fake separators, no model downloads
 plugin/
   CMakeLists.txt                 JUCE 8 via FetchContent (or -DJUCE_DIR)
@@ -66,7 +71,7 @@ plugin shows `detail` as-is, so messages are written for musicians.
 |---|---|---|---|
 | GET | `/health` | – | `{status: loading\|ok\|error, stage, error, version, pid, device, backend, gpu, vram_gb, profile, gpu_hint}`; when ok also `stems[], stem_model, text_model, output_dir, queued` |
 | POST | `/prepare` | `{source_path}` | 202 + Job (`kind: "prepare"`). Pre-separates stems; duplicates merged |
-| POST | `/plan` | `{prompt}` | Plan dict incl. `summary` (dry run, no audio) |
+| POST | `/plan` | `{prompt}` | Plan dict incl. `summary`, `runnable`, `problem` (dry run, no audio) |
 | POST | `/jobs` | `{source_path, prompt, output_dir?}` | 202 + Job |
 | GET | `/jobs/{id}` | – | Job |
 | DELETE | `/jobs/{id}` | – | Job (cancel requested) |
@@ -79,17 +84,24 @@ endpoint returns 503 until the status is `ok`. A failed load sets
 `status: "error"` with the message, and the server keeps running so the
 plugin can show it.
 
-**`stemprompt-server --detach`** starts the server in the background (no
-console window on Windows, its own session elsewhere, log written to
-`--log-file`). It returns once the server is listening and does nothing if a
+**`stemprompt-server --detach`** starts the server in the background, log
+written to `--log-file`. On Windows it gets a *hidden* console
+(`CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`), not `DETACHED_PROCESS`: a
+process with no console at all pops up a visible terminal the first time it,
+or a library it runs, needs one. Child processes inherit the hidden console.
+Elsewhere it runs in its own session. It returns once the server is listening and does nothing if a
 server is already running on that port. `launcher.py` never imports torch, so
 this takes a second or two. The detached server outlives the plugin and FL.
 
 `Job = {id, status, stage, progress, error, result_path, plan_summary, ...}`
 `status ∈ queued | running | done | error | cancelled`
 
-The prompt is parsed during `POST /jobs`, so a bad prompt fails right away
-with a 400 instead of sitting in the queue.
+**Fail fast.** `/plan` answers `runnable: false` with a `problem` written for
+musicians when this server can't run the prompt (for example, a free-text
+query with no text model loaded); the plugin shows the problem and disables
+Separate. `POST /jobs` parses the prompt and makes the same check before
+queueing, so an unparseable *or* unrunnable prompt gets a 400 right away
+instead of failing after the queue and the audio decode.
 
 ## 4. Backend
 
@@ -128,32 +140,65 @@ adding for prompts like "the part that comes in at the drop".
 
 ### 4.2 Engine (`engine.py`)
 
-1. Load the source as float32 `(channels, samples)` at its own sample rate.
-2. `parse_prompt` → Plan. Stop early if the plan needs a text model and none
-   is loaded. The error suggests rephrasing with stem names.
-3. **Stems.** Skipped if the plan is pass-through or needs nothing from
-   Demucs. Otherwise they come from the `StemCache`, keyed by
-   `sha1(file bytes)` + model, so re-prompting the same clip is instant.
-   Stems are stored as `.npy` at the source rate.
-4. **Combine the fixed stems:**
-   - all kept → original mix (no separation artifacts)
-   - `residual_mode` and fewer dropped than kept → `mix − Σ dropped`. This
-     keeps the parts Demucs misassigns, which usually sounds better for
-     "everything except X".
-   - else → `Σ kept`
-5. **Queries.** `result ± QuerySeparator(host_stem or mix, query)`.
-   Host-less removals search the current result. Each estimate is cached per
-   (file, host, query).
-6. Write a **32-bit float WAV** with the same rate, channels and length as the
-   source, so the result lines up sample-for-sample when dropped at the
-   clip's start. Float means summing and subtracting can't clip, and levels
-   match the original.
-   Name: `<source>__<prompt-slug>__<hash6>.wav` in the output dir. Every
-   result gets a new name, so FL never plays a stale cached sample.
+`run` does the cheap checks first and decodes audio only when a step needs it:
 
-Progress: load 0–5 %, Demucs 5–60 %, queries 60–95 %, write 95–100 %.
-Cancellation is checked between stages; a running model call can't be
-interrupted mid-way.
+1. **Validate.** The file exists and has a supported extension.
+2. **Plan.** `parse_prompt` → Plan, then `Engine.problem(plan)`: can this
+   server run it (text model loaded, Demucs loaded)? An unrunnable prompt
+   fails here, before the file is read. `/plan` and `POST /jobs` use the same
+   check (§3).
+3. **Hash.** `sha1(file bytes)` for the cache key. The sample rate comes from
+   the file header (`sf.info`), so nothing is decoded yet.
+4. **Stems.** Skipped if the plan is pass-through or keeps every stem with no
+   hosted query. Otherwise they come from the `StemCache`; on a miss the
+   source is decoded, separated, fitted to the source's length and channel
+   count, **made mixture-consistent**, and cached. A job on a clip whose
+   stems are already cached never decodes it (the source is wrapped in
+   `_LazyAudio`, which decodes at most once, on first use).
+5. **Combine the fixed stems:**
+   - all kept → the original mix (decoded now), with no separation artifacts
+   - none kept → silence, then the queries below
+   - else → `Σ kept`. Consistent stems sum to the mix, so this is the same
+     as `mix − Σ dropped`; one rule covers both and there is no
+     `residual_mode` any more.
+6. **Queries.** `result ± QuerySeparator(host stem, or the mix for host-less
+   additions, query)`. Host-less removals search the current result. Each
+   estimate is cached per (file, host, query); a host-less removal's host
+   key includes the plan summary, since what it searches depends on the
+   plan. The source is decoded here only on a cache miss that needs the mix.
+7. **Write** a **32-bit float WAV** with the same rate, channels and length
+   as the source, so the result lines up sample-for-sample when dropped at
+   the clip's start. Float means summing and subtracting can't clip, and
+   levels match the original. Name: `<source>__<prompt-slug>__<hash6>.wav`
+   in the output dir. Every result gets a new name, so FL never plays a
+   stale cached sample.
+
+**Mixture consistency.** Demucs stems don't add up to the mix: `htdemucs_ft`
+runs one model per stem and nothing ties them together, so part of the mix
+is in no stem (or in two). `make_consistent` takes the residual
+`mix − Σ stems` and adds an equal share to each stem, so the stems sum to the
+mix exactly. Evaluated with `scripts/eval_separation.py` on six songs with
+real stems (SDR averaged over all 14 kept-stem combinations), equal sharing
+beat the old rule (`Σ kept`, or `mix − Σ dropped` when fewer stems were
+dropped than kept) on every song: +0.2, +5.6, +0.1, +0.1 (a mastered,
+limited mix), +0.3 and +0.1 dB. On the song with the largest residual,
+single stems went from drums 5.2 / bass 14.0 / other 11.0 / vocals 7.5 dB to
+11.7 / 17.5 / 13.7 / 11.9 dB.
+
+**Cache.** `<cache>/<stem_key>/<sha1>/<stem>.npy` at the source rate, plus
+`q_<hash>.npy` query estimates in the same folder.
+`stem_key = <separator cache_id>_v<STEM_CACHE_VERSION>`; for Demucs,
+`cache_id = demucs:<model>_shifts<n>_overlap<x>`, so switching quality
+presets on the same model doesn't reuse stems made with other settings.
+`STEM_CACHE_VERSION` (now 2: consistent stems) is bumped whenever cached
+stems would come out differently for the same file and settings; old folders
+are simply never read again. Every `.npy` is written to a `.tmp` file next to
+it and renamed into place (`os.replace`), so a crash mid-write can't leave a
+truncated file that breaks every later job on that clip.
+
+Progress: reading the clip 2 %, stems 5–60 % (decode, then Demucs per
+chunk), queries 60–95 %, writing 97 %, done 100 %. Every progress report is
+also a cancellation point (§4.4b).
 
 ### 4.3 Separators
 
@@ -188,6 +233,11 @@ user job then finds the stems cached and finishes in well under a second. Caller
 objects. The last 100 finished jobs are kept in memory and older ones are
 pruned. There is no persistence: a server restart forgets jobs, but cached
 stems stay on disk.
+
+Expected failures (`PlanError`, `SeparatorUnavailable`, `FileNotFoundError`:
+a bad prompt, a missing model, a moved clip) are logged as one line with the
+message the plugin shows. Anything else is a bug and is logged with its full
+traceback.
 
 ### 4.4b Cancellation
 
@@ -270,20 +320,32 @@ picks up the current status.
   an `AudioThumbnail` waveform so you can confirm the right clip went in.
   A drop immediately sends `POST /prepare`.
 - Prompt `TextEditor`: Enter submits. 350 ms after you stop typing, it calls
-  `POST /plan` and shows "Will keep: …" (or why the prompt can't be read),
-  so you see the interpretation before running anything.
-- `Separate` / `Cancel` button.
+  `POST /plan` and shows "Will keep: …", so you see the interpretation before
+  running anything. The line has room for two rows of text.
+- `Separate` / `Cancel` button. **Separate is disabled** while `/plan` says
+  the prompt can't be read (400) or can't run on this server
+  (`runnable: false`); the interpretation line shows why, in red. Typing
+  re-enables it until the next `/plan` answer. `/plan` isn't asked while a
+  job runs, so a prompt edited during a job is checked when the job ends.
+  Older servers that don't send `runnable` are treated as runnable, and the
+  server still validates on submit either way. Cancel is always enabled.
 - "Interpreted as: …" label: the server's `plan_summary`, so you can see how
   the prompt was read.
 - `ProgressBar`: spinner while connecting or queued, then real progress.
+  An error or cancel resets it to empty rather than leaving it half full.
+- Status label (two rows): the job's stage, error or result.
 - `ClipView(result)`: `mouseDrag` →
   `DragAndDropContainer::performExternalDragDropOfFiles`, plus a "Show in
   folder" button.
 - **Play/Stop**: previews the result through the plugin's own output. The
   file is read ahead on a background thread, resampled to the host rate, and
   mixed on top of the slot's audio (which is silence when FL is stopped).
-  FL's "smart disable" can stop the plugin processing when it has no input; turn it off for
-  this slot if preview is silent.
+  While it plays, the status label shows "Previewing m:ss / m:ss through this
+  mixer insert". FL's Smart Disable can stop calling the plugin when its
+  input is silent. The processor counts `processBlock` calls; if the count
+  stops moving for about half a second while a preview is on, the label says
+  the preview is silent and to turn off Smart Disable or start playback.
+  When the preview stops, the job status comes back.
 - Footer: server state, polled every second while starting and every 10 s
   once ready. It shows "Server starting: <stage>", "GPU (ROCm): AMD Radeon RX
   6650 XT (8 GB) | htdemucs_ft", "CPU mode (8 threads) | htdemucs", or
@@ -370,13 +432,14 @@ stemprompt-server --segment 4      # cap VRAM if other GPU plugins need room
 stemprompt-server --model htdemucs_6s --text-backend audiosep --audiosep-root ~/src/AudioSep
 ```
 
-Plugin (Windows, VS 2022):
+Plugin (Windows: VS 2022 Build Tools with the C++ workload, plus CMake;
+`pip install cmake` in a venv works):
 ```bash
 cd plugin
-cmake -B build -G "Visual Studio 17 2022"
+cmake -B build -G "Visual Studio 17 2022" -A x64
 cmake --build build --config Release
 # copy build/StemPrompt_artefacts/Release/VST3/StemPrompt.vst3
-#   to C:\Program Files\Common Files\VST3, then rescan plugins in FL
+#   to C:\Program Files\Common Files\VST3 (admin), then rescan plugins in FL
 ```
 
 After installing the plugin, open it in FL: Settings opens on first run.
@@ -397,13 +460,16 @@ UI work without real models: `stemprompt-server --dev-fake-separators`
 
 ## 8. Next steps (in rough priority order)
 
-1. Test inside FL on Windows:
-   - drag in and out (§6)
-   - auto-start (no console window should appear)
-   - preview playback, including the smart-disable caveat
+1. Finish testing inside FL on Windows. Tested by the owner so far (RX 6650
+   XT, ROCm): dragging clips in and results out (§6), GPU use, and server
+   auto-start. Waiting for the owner's retest of this round's fixes:
+   - no console window when the server auto-starts (hidden console, §3)
+   - preview playback and its status line, including the Smart Disable
+     message
+   - Separate disabled for a prompt the server can't run
 
-   Then benchmark the presets on real hardware and adjust `auto_profile`'s
-   thresholds to match.
+   Then adjust `auto_profile`'s thresholds to the measured timings
+   (`AMD_ROCM_WINDOWS.md`).
 2. Exercise the AudioSep adapter end-to-end, then add a SAM Audio adapter and
    compare them on real material.
 3. LLM planner fallback for prompts the rules can't parse. Show its plan
@@ -412,4 +478,5 @@ UI work without real models: `stemprompt-server --dev-fake-separators`
    position.
 
 Done: server auto-start and settings panel (§5.2b), preview playback, live
-prompt preview, and mid-job cancellation (§4.4b).
+prompt preview, mid-job cancellation (§4.4b), mixture-consistent stems and
+the separation eval script (§4.2).

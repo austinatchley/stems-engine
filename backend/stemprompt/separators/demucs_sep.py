@@ -54,6 +54,12 @@ class DemucsSeparator:
         self.stems: tuple[str, ...] = tuple(self._model.sources)
         self.on_fallback = None  # set by Engine to surface "using CPU" in the plugin
 
+    @property
+    def cache_id(self) -> str:
+        """Stem-cache key: settings that change the output, not just the model.
+        (The OOM ladder's smaller segments change it only marginally.)"""
+        return f"{self.name}_shifts{self.shifts}_overlap{self.overlap}"
+
     @classmethod
     def from_profile(cls, profile: gpu.Profile, device: str) -> "DemucsSeparator":
         return cls(profile.model, device, shifts=profile.shifts,

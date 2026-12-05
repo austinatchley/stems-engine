@@ -24,6 +24,24 @@ stemprompt-server --register   # tells the plugin where Python is; nothing to se
 
 The plugin starts the server by itself from then on.
 
+### Building the plugin on Windows
+
+Needs **Visual Studio 2022 Build Tools** with the *Desktop development with
+C++* workload, and **CMake** (3.22+). If CMake isn't installed, a Python venv
+works: `pip install cmake`. From a new terminal (so it sees the new tools):
+
+```powershell
+cd plugin
+cmake -B build -G "Visual Studio 17 2022" -A x64
+cmake --build build --config Release
+```
+
+The first configure downloads JUCE. Then copy
+`build\StemPrompt_artefacts\Release\VST3\StemPrompt.vst3` (a folder) to
+`C:\Program Files\Common Files\VST3`. That needs an administrator terminal
+or Explorer's admin prompt. Rescan plugins in FL and add StemPrompt to a mixer
+insert.
+
 Example prompts: `vocals`, `drums and bass`, `instrumental`, `no vocals and bass`,
 `everything without drums plus vocals`, `drums minus the hi-hats` (needs a text model),
 `vocals and the pluck synth` (needs a text model).

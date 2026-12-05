@@ -34,7 +34,8 @@ builds, so expect some breakage.
 | Disk | ~6 GB free for the ROCm and PyTorch wheels plus model weights |
 | Git | Needed to clone the repo |
 
-Verify:
+Verify (in a terminal opened *after* installing Python: terminals that were
+already open don't see `py` and report it as not found):
 ```powershell
 py -3.12 --version                     # Python 3.12.x
 (Get-CimInstance Win32_VideoController).Name, (Get-CimInstance Win32_VideoController).DriverVersion
@@ -109,6 +110,9 @@ pip install -e .                       # server deps only; no torch
 pip install --no-deps demucs           # Demucs itself, without its torch pin
 pip install julius einops openunmix pyyaml tqdm dora-search pytest httpx
 ```
+pip may then warn `demucs ... requires sphn, which is not installed`. That's
+harmless: StemPrompt doesn't use the code that needs it, so ignore the
+warning (don't install packages to silence it).
 
 Verify torch is still the ROCm build:
 ```powershell
@@ -174,6 +178,19 @@ curl.exe -s http://127.0.0.1:47800/health
 Report the `device`, `gpu` and `profile` fields, the `check_gpu.py` timings,
 and the time for one real song (`seconds` in the finished job's JSON) back
 to the user.
+
+### Measured on an RX 6650 XT (ROCm, TheRock wheels)
+
+| Test | Time |
+|---|---|
+| `check_gpu.py`, 30 s clip, full-size network | GPU 1.76 s vs CPU 72.9 s (41× faster) |
+| `htdemucs_ft` (balanced, the 8 GB default), 2:36 song | 21.6 s |
+| `htdemucs_ft`, 4–5 minute songs | 33–37 s |
+| `htdemucs` (fast), 4–5 minute songs | 8–9 s |
+
+Times are for the first separation of a clip; re-prompting a clip whose stems
+are cached skips Demucs entirely. If yours are several times slower,
+check the server log's `device:` line says `cuda`, not `cpu`.
 
 ## 5b. Connect the plugin
 

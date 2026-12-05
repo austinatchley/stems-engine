@@ -28,6 +28,8 @@ private:
     void schedulePlanPreview();
     void requestPlanPreview (int generation);
     void showSettings (bool show);
+    void updateRunButton();
+    void showPreviewStatus();
 
     StemPromptProcessor& processor;
 
@@ -53,6 +55,11 @@ private:
     bool healthInFlight = false;
     int ticks = 0;
     int planGeneration = 0;
+    bool planBlocked = false;        // /plan said the server can't run this prompt
+    bool planCheckPending = false;   // prompt changed while a job ran; /plan not asked yet
+    juce::uint32 lastBlocks = 0;     // preview: processBlock count at the last tick
+    int stalledTicks = 0;            // preview: ticks without a processBlock call
+    bool previewStatusShown = false;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (StemPromptEditor)
 };

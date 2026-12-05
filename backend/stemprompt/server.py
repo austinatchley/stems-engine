@@ -118,9 +118,11 @@ def create_app(engine: Engine | None = None, info: dict | None = None,
     def plan(req: PlanRequest):
         eng, _ = need_ready()
         try:
-            return eng.plan(req.prompt).to_dict()
+            plan = eng.plan(req.prompt)
         except PlanError as e:
             raise HTTPException(400, str(e))
+        why = eng.problem(plan)
+        return {**plan.to_dict(), "runnable": why is None, "problem": why}
 
     @app.post("/jobs", status_code=202)
     def submit(req: JobRequest):

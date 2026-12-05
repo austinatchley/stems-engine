@@ -83,10 +83,12 @@ def detach(argv: list[str] | None, port: int, log_file: Path | None) -> int:
 
     kwargs: dict = {"stdin": subprocess.DEVNULL, "close_fds": True}
     if os.name == "nt":
-        # No console window, not killed when the launching process exits.
-        kwargs["creationflags"] = (subprocess.DETACHED_PROCESS
-                                   | subprocess.CREATE_NEW_PROCESS_GROUP
-                                   | getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        # A hidden console, not DETACHED_PROCESS: a detached server has no
+        # console at all, so the first console it (or a library) needs pops up
+        # a visible terminal window. Children inherit the hidden one instead.
+        # Windows doesn't kill children when the launcher exits either way.
+        kwargs["creationflags"] = (subprocess.CREATE_NO_WINDOW
+                                   | subprocess.CREATE_NEW_PROCESS_GROUP)
     else:
         kwargs["start_new_session"] = True
 

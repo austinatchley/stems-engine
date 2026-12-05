@@ -18,6 +18,11 @@ def load(path: str | Path) -> tuple[np.ndarray, int]:
     return np.ascontiguousarray(data.T), sr
 
 
+def samplerate(path: str | Path) -> int:
+    """From the file header: no decode."""
+    return sf.info(str(path)).samplerate
+
+
 def save(path: str | Path, audio: np.ndarray, sr: int) -> None:
     # 32-bit float WAV: no clipping when stems are summed/subtracted, and the
     # gain of the result matches the original clip exactly.

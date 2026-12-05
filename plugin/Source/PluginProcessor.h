@@ -42,6 +42,11 @@ public:
     bool startPreview (const juce::File&);
     void stopPreview();
     bool isPreviewing() const { return transport.isPlaying(); }
+    double getPreviewPosition() const { return transport.getCurrentPosition(); }
+    double getPreviewLength() const { return transport.getLengthInSeconds(); }
+    // Increments on every processBlock. If it stops moving while a preview is
+    // playing, the host isn't processing the plugin (FL's Smart Disable).
+    juce::uint32 getBlocksProcessed() const noexcept { return blocksProcessed.load(); }
 
     // ---- AudioProcessor
     void prepareToPlay (double sampleRate, int samplesPerBlock) override;
@@ -84,6 +89,7 @@ private:
     std::unique_ptr<juce::AudioFormatReaderSource> previewSource;
     juce::AudioBuffer<float> previewBuffer;
     std::atomic<int> previewChannels { 0 };
+    std::atomic<juce::uint32> blocksProcessed { 0 };
 
     std::atomic<bool> shuttingDown { false };
     juce::ThreadPool backgroundPool { 2 };  // last member: destroyed first, waits for its jobs

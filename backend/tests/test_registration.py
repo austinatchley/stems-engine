@@ -22,6 +22,8 @@ def test_register_cli_writes_python_path(tmp_path):
     f = tmp_path / ".config" / "StemPrompt" / "server.json"
     if sys.platform == "darwin":
         f = tmp_path / "Library" / "Application Support" / "StemPrompt" / "server.json"
+    elif os.name == "nt":  # %APPDATA%, which _isolated_env points into tmp_path
+        f = tmp_path / "AppData" / "StemPrompt" / "server.json"
     data = json.loads(f.read_text())
     assert Path(data["python"]).resolve() == Path(sys.executable).resolve()
     assert data["backend_dir"] == str(BACKEND)

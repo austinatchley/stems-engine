@@ -9,7 +9,8 @@
 // mixer slot. Separation happens offline in the Python server. The processor
 // owns the job, machine-wide settings, the per-project state FL saves with the
 // project, and a preview player that mixes a result into the slot's output.
-class StemPromptProcessor : public juce::AudioProcessor
+class StemPromptProcessor : public juce::AudioProcessor,
+                            private juce::Timer
 {
 public:
     StemPromptProcessor();
@@ -72,6 +73,11 @@ public:
     void setStateInformation (const void*, int) override;
 
 private:
+    // Tells a running server this plugin is still loaded, so it doesn't stop
+    // itself (backend lifetime.py). Never starts a server.
+    void timerCallback() override;
+    std::atomic<bool> heartbeatInFlight { false };
+
     juce::ValueTree state { "StemPrompt" };
     JobRunner jobRunner;
 

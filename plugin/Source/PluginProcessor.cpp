@@ -18,10 +18,12 @@ StemPromptProcessor::StemPromptProcessor()
     jobRunner.setSettings (settings);
     previewFormats.registerBasicFormats();
     previewThread.startThread();
+    startTimer (30'000);
 }
 
 StemPromptProcessor::~StemPromptProcessor()
 {
+    stopTimer();
     shuttingDown = true;          // background jobs poll this and return
     ++prepareGeneration;
     stopPreview();
@@ -81,6 +83,19 @@ void StemPromptProcessor::applySettings (const AppSettings& s)
     }
     s.save();
     jobRunner.setSettings (getSettings());
+}
+
+void StemPromptProcessor::timerCallback()
+{
+    if (heartbeatInFlight.exchange (true))
+        return;
+    const auto url = getSettings().serverUrl();
+    runInBackground ([this, url]
+    {
+        // Fails fast (connection refused) when no server is running.
+        BackendClient (url).post ("/heartbeat", juce::var (new juce::DynamicObject()), 1500);
+        heartbeatInFlight = false;
+    });
 }
 
 // --------------------------------------------------------------------------- prepare

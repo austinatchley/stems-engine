@@ -109,6 +109,11 @@ class JobManager:
                     j.status, j.stage, j.finished = "cancelled", "Cancelled", time.time()
             return j.snapshot() if j else None
 
+    def busy(self) -> bool:
+        """A job is queued or running (keeps an idle-exiting server alive)."""
+        with self._lock:
+            return any(j.status in ("queued", "running") for j in self._jobs.values())
+
     def queue_depth(self) -> int:
         with self._lock:
             return sum(j.status == "queued" for j in self._jobs.values())

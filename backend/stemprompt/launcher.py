@@ -101,6 +101,12 @@ def detach(argv: list[str] | None, port: int, log_file: Path | None) -> int:
     deadline = time.monotonic() + DETACH_WAIT_S
     while time.monotonic() < deadline:
         if proc.poll() is not None:
+            if (h := health(port)) is not None:
+                # Lost a race: another launch (e.g. a second plugin instance)
+                # bound the port first. Its server is the one to use.
+                print(f"[stemprompt] already running on port {port} "
+                      f"(status: {h.get('status')}, pid {h.get('pid')})")
+                return 0
             print(f"[stemprompt] server exited during startup (code {proc.returncode}); "
                   f"see {log_file}")
             print(_tail(log_file))

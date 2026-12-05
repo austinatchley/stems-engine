@@ -32,6 +32,14 @@ Result launch (const AppSettings& s)
     if (! s.canLaunch())
         return { false, notRunningMessage (s) };
 
+    // Opening the window, dropping a clip and pressing Separate can each
+    // launch. One launch at a time per FL process, and re-check after waiting:
+    // the launch before this one has probably started the server already.
+    static juce::CriticalSection launchLock;
+    const juce::ScopedLock sl (launchLock);
+    if (checkHealth (s, 1000).reachable)
+        return { true, "already running" };
+
     juce::StringArray cmd { s.python.getFullPathName(), "-m", "stemprompt.server", "--detach",
                             "--port", juce::String (s.port),
                             "--quality", s.quality,

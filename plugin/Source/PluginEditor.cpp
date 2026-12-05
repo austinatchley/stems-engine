@@ -38,6 +38,8 @@ StemPromptEditor::StemPromptEditor (StemPromptProcessor& p)
     promptBox.onTextChange = [this]
     {
         processor.setPrompt (promptBox.getText());
+        planBlocked = false;  // re-checked by the debounced /plan below
+        updateRunButton();
         schedulePlanPreview();
     };
     promptBox.onReturnKey = [this]
@@ -99,8 +101,8 @@ StemPromptEditor::StemPromptEditor (StemPromptProcessor& p)
 
     startTimerHz (timerHz);
     setResizable (true, true);
-    setResizeLimits (480, 400, 1200, 900);
-    setSize (580, 460);
+    setResizeLimits (480, 430, 1200, 900);
+    setSize (580, 490);
 }
 
 StemPromptEditor::~StemPromptEditor()
@@ -127,6 +129,7 @@ void StemPromptEditor::timerCallback()
     const bool playing = processor.isPreviewing();
     playButton.setButtonText (playing ? "Stop" : "Play");
     playButton.setEnabled (playing || resultView.getFile().existsAsFile());
+    showPreviewStatus();
 
     // Poll quickly while the server is starting, slowly once it's ready.
     ++ticks;
@@ -225,6 +228,44 @@ void StemPromptEditor::showServerInfo (const ServerControl::Health& h)
         schedulePlanPreview();  // the server just came up: interpret what's typed
 }
 
+void StemPromptEditor::showPreviewStatus()
+{
+    if (! processor.isPreviewing())
+    {
+        stalledTicks = 0;
+        if (previewStatusShown)
+        {
+            previewStatusShown = false;
+            refreshFromStatus();  // put the job status back
+        }
+        return;
+    }
+
+    const auto blocks = processor.getBlocksProcessed();
+    stalledTicks = blocks == lastBlocks ? stalledTicks + 1 : 0;
+    lastBlocks = blocks;
+    previewStatusShown = true;
+
+    if (stalledTicks >= 2)  // ~0.5 s with no audio callback
+    {
+        statusLabel.setColour (juce::Label::textColourId, accent);
+        statusLabel.setText ("Preview is on but silent: FL isn't processing this plugin. "
+                             "Turn off Smart Disable for it, or start FL's playback.",
+                             juce::dontSendNotification);
+        return;
+    }
+    auto mmss = [] (double s)
+    {
+        const int t = juce::roundToInt (s);
+        return juce::String (t / 60) + ":" + juce::String (t % 60).paddedLeft ('0', 2);
+    };
+    statusLabel.setColour (juce::Label::textColourId, juce::Colours::white);
+    statusLabel.setText ("Previewing " + mmss (processor.getPreviewPosition()) + " / "
+                             + mmss (processor.getPreviewLength())
+                             + " through this mixer insert",
+                         juce::dontSendNotification);
+}
+
 // ----------------------------------------------------------------- live prompt preview
 
 void StemPromptEditor::schedulePlanPreview()
@@ -263,17 +304,29 @@ void StemPromptEditor::requestPlanPreview (int generation)
             auto& label = safe->interpretation;
             if (r.ok())
             {
-                juce::String text = "Will " + r.json.getProperty ("summary", "").toString();
-                if ((bool) r.json.getProperty ("needs_text_model", false))
-                    text << "  (needs a text model)";
-                label.setColour (juce::Label::textColourId, textDim);
-                label.setText (text, juce::dontSendNotification);
+                // Older servers don't send "runnable": treat them as runnable.
+                const bool runnable = (bool) r.json.getProperty ("runnable", true);
+                safe->planBlocked = ! runnable;
+                if (runnable)
+                {
+                    label.setColour (juce::Label::textColourId, textDim);
+                    label.setText ("Will " + r.json.getProperty ("summary", "").toString(),
+                                   juce::dontSendNotification);
+                }
+                else
+                {
+                    label.setColour (juce::Label::textColourId, errorCol);
+                    label.setText (r.json.getProperty ("problem", "").toString(),
+                                   juce::dontSendNotification);
+                }
             }
             else if (r.status == 400)
             {
+                safe->planBlocked = true;  // e.g. a prompt that selects nothing
                 label.setColour (juce::Label::textColourId, errorCol);
                 label.setText (r.error, juce::dontSendNotification);
             }
+            safe->updateRunButton();
         });
     });
 }
@@ -288,6 +341,8 @@ void StemPromptEditor::startOrCancel()
         runner.cancel();
         return;
     }
+    if (planBlocked)
+        return;  // the interpretation line already says why
 
     const auto source = sourceView.getFile();
     const auto prompt = promptBox.getText().trim();
@@ -319,12 +374,15 @@ void StemPromptEditor::refreshFromStatus()
     const auto s = processor.getJobRunner().getStatus();
 
     runButton.setButtonText (s.isBusy() ? "Cancel" : "Separate");
+    updateRunButton();
     sourceView.setEnabled (! s.isBusy());
 
-    // -1 makes the JUCE progress bar show an indeterminate spinner.
+    // -1 makes the JUCE progress bar show an indeterminate spinner. A failed or
+    // cancelled job resets it, so it never sits at a half-finished value.
     progressValue = (s.state == State::connecting || s.state == State::queued) ? -1.0
-                  : s.state == State::idle ? 0.0
-                                           : s.progress;
+                  : (s.state == State::idle || s.state == State::error
+                     || s.state == State::cancelled) ? 0.0
+                                                     : s.progress;
 
     if (s.planSummary.isNotEmpty())
     {
@@ -350,6 +408,12 @@ void StemPromptEditor::refreshFromStatus()
         processor.setResultFile (s.resultFile);
     }
     revealButton.setEnabled (resultView.getFile().existsAsFile());
+}
+
+void StemPromptEditor::updateRunButton()
+{
+    // Cancel must always work; Separate is off while the prompt can't run.
+    runButton.setEnabled (processor.getJobRunner().getStatus().isBusy() || ! planBlocked);
 }
 
 // ----------------------------------------------------------------- layout
@@ -380,9 +444,9 @@ void StemPromptEditor::resized()
     promptBox.setBounds (row);
 
     r.removeFromTop (4);
-    interpretation.setBounds (r.removeFromTop (20));
+    interpretation.setBounds (r.removeFromTop (34));  // two lines
     progressBar.setBounds (r.removeFromTop (16));
-    statusLabel.setBounds (r.removeFromTop (22));
+    statusLabel.setBounds (r.removeFromTop (34));     // two lines
     r.removeFromTop (6);
 
     auto footer = r.removeFromBottom (18);

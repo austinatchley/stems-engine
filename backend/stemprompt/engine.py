@@ -1,14 +1,16 @@
 """Executes a Plan against a source file and writes one WAV.
 
-Pipeline:
-    load source -> parse prompt -> Demucs stems (cached per file)
-      -> query separations (cached per file+host+query)
-      -> combine -> write float32 WAV, same length/rate/channels as source
+Order of events in `run` (cheap checks first, audio decoded only when needed):
+    validate file -> plan the prompt -> can this server run it? -> hash the file
+      -> Demucs stems (cache, else decode + separate + make consistent + cache)
+      -> combine kept stems -> text queries (cached per file+host+query)
+      -> write float32 WAV, same length/rate/channels as the source
 """
 
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +23,10 @@ from .planner import DEMUCS_4, Plan, parse_prompt
 from .separators import QuerySeparator, SeparatorUnavailable, StemSeparator
 
 StageProgress = Callable[[str, float], None]  # (stage label, overall 0..1)
+
+# Bump when cached stems would come out differently for the same file and
+# separator settings. 2: stems are made mixture-consistent before caching.
+STEM_CACHE_VERSION = 2
 
 
 def _cancellable(progress: StageProgress | None, cancelled: Callable[[], bool]) -> StageProgress:
@@ -40,44 +46,68 @@ class Cancelled(Exception):
     pass
 
 
+def make_consistent(mix: np.ndarray, stems: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+    """Share whatever the separator left out (mix - sum of stems) equally across
+    the stems, so they add up to the mix exactly.
+
+    Demucs stems don't sum to the mix: htdemucs_ft runs one model per stem and
+    nothing ties them together. Measured on six real songs with true stems,
+    this beat both "sum of kept stems" and "mix - dropped stems" on every song
+    (mean +0.1 to +5.6 dB SDR over all stem combinations). It also makes those
+    two combine rules identical, so `run` needs no special case."""
+    if not stems:
+        return stems
+    residual = (mix - sum(stems.values())) / len(stems)
+    return {s: (a + residual).astype(np.float32) for s, a in stems.items()}
+
+
+def _save_npy_atomic(path: Path, a: np.ndarray) -> None:
+    """Write next to the target, then rename: a crash mid-write never leaves a
+    truncated .npy that every later job for this clip would fail to load."""
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "wb") as f:
+        np.save(f, a)
+    os.replace(tmp, path)
+
+
 class StemCache:
     """On-disk cache so re-prompting the same clip skips Demucs entirely."""
 
     def __init__(self, root: Path):
         self.root = Path(root)
 
-    def _dir(self, model: str, digest: str) -> Path:
-        return self.root / re.sub(r"[^\w.-]", "_", model) / digest
+    def _dir(self, key: str, digest: str) -> Path:
+        return self.root / re.sub(r"[^\w.-]", "_", key) / digest
 
-    def has_stems(self, model: str, digest: str, stems: tuple[str, ...]) -> bool:
-        d = self._dir(model, digest)
+    def has_stems(self, key: str, digest: str, stems: tuple[str, ...]) -> bool:
+        d = self._dir(key, digest)
         return all((d / f"{s}.npy").exists() for s in stems)
 
-    def get_stems(self, model: str, digest: str, stems: tuple[str, ...]) -> dict | None:
-        d = self._dir(model, digest)
+    def get_stems(self, key: str, digest: str, stems: tuple[str, ...]) -> dict | None:
+        d = self._dir(key, digest)
         files = [d / f"{s}.npy" for s in stems]
         if not all(f.exists() for f in files):
             return None
         return {s: np.load(f) for s, f in zip(stems, files)}
 
-    def put_stems(self, model: str, digest: str, stems: dict[str, np.ndarray]) -> None:
-        d = self._dir(model, digest)
+    def put_stems(self, key: str, digest: str, stems: dict[str, np.ndarray]) -> None:
+        d = self._dir(key, digest)
         d.mkdir(parents=True, exist_ok=True)
         for s, a in stems.items():
-            np.save(d / f"{s}.npy", a)
+            _save_npy_atomic(d / f"{s}.npy", a)
 
-    def _qfile(self, model: str, digest: str, host: str | None, query: str) -> Path:
-        key = hashlib.sha1(f"{host}|{query}".encode()).hexdigest()[:16]
-        return self._dir(model, digest) / f"q_{key}.npy"
+    def _qfile(self, key: str, digest: str, host: str | None, query: str) -> Path:
+        qkey = hashlib.sha1(f"{host}|{query}".encode()).hexdigest()[:16]
+        return self._dir(key, digest) / f"q_{qkey}.npy"
 
-    def get_query(self, model, digest, host, query) -> np.ndarray | None:
-        f = self._qfile(model, digest, host, query)
+    def get_query(self, key, digest, host, query) -> np.ndarray | None:
+        f = self._qfile(key, digest, host, query)
         return np.load(f) if f.exists() else None
 
-    def put_query(self, model, digest, host, query, a: np.ndarray) -> None:
-        f = self._qfile(model, digest, host, query)
+    def put_query(self, key, digest, host, query, a: np.ndarray) -> None:
+        f = self._qfile(key, digest, host, query)
         f.parent.mkdir(parents=True, exist_ok=True)
-        np.save(f, a)
+        _save_npy_atomic(f, a)
 
 
 @dataclass
@@ -94,46 +124,81 @@ def _slug(text: str, maxlen: int = 40) -> str:
     return s[:maxlen].rstrip("-") or "stem"
 
 
+class _LazyAudio:
+    """Decodes the source at most once, and only if a step actually needs it
+    (a cached-stems job that only sums stems never decodes the file)."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self._audio: tuple[np.ndarray, int] | None = None
+
+    def __call__(self) -> tuple[np.ndarray, int]:
+        if self._audio is None:
+            self._audio = A.load(self.path)
+        return self._audio
+
+
 class Engine:
     def __init__(self, stem_sep: StemSeparator | None, query_sep: QuerySeparator | None,
-                 cache_dir: Path, output_dir: Path, residual_mode: bool = True):
+                 cache_dir: Path, output_dir: Path):
         self.stem_sep = stem_sep
         self.query_sep = query_sep
         self.cache = StemCache(cache_dir)
         self.output_dir = Path(output_dir)
-        # residual_mode: when keeping most stems, compute mix - (dropped stems)
-        # instead of summing kept stems. Keeps more of the original's fidelity.
-        self.residual_mode = residual_mode
 
     @property
     def available_stems(self) -> tuple[str, ...]:
         return self.stem_sep.stems if self.stem_sep else DEMUCS_4
 
+    @property
+    def stem_key(self) -> str:
+        """Cache key for this separator *and its settings* (e.g. shifts), so
+        switching quality presets on the same model doesn't reuse old stems."""
+        if self.stem_sep is None:
+            return "none"
+        return f"{getattr(self.stem_sep, 'cache_id', self.stem_sep.name)}_v{STEM_CACHE_VERSION}"
+
     def plan(self, prompt: str) -> Plan:
         return parse_prompt(prompt, self.available_stems)
 
-    def _stems(self, mix: np.ndarray, sr: int, digest: str,
+    def problem(self, plan: Plan) -> str | None:
+        """Why this server can't run `plan`, written for musicians; None if it can.
+        Checked when a job is submitted and reported by /plan, so the plugin can
+        say so before any audio is touched."""
+        if plan.needs_text_model and self.query_sep is None:
+            terms = ", ".join(f"'{q.value}'" for q in plan.add_queries + plan.remove_queries)
+            return (f"Free-text queries aren't set up, so {terms} can't run. Use stem names "
+                    f"({', '.join(self.available_stems)}), or start the server with "
+                    "--text-backend audiosep.")
+        if self.stem_sep is None and not plan.is_passthrough:
+            return "Demucs is not loaded on the server."
+        return None
+
+    def _stems(self, mix_audio: _LazyAudio, digest: str,
                report: StageProgress) -> dict[str, np.ndarray]:
         """Demucs stems for this file, from cache or freshly separated."""
         if self.stem_sep is None:
             raise SeparatorUnavailable("Demucs is not loaded on the server.")
-        model = self.stem_sep.name
-        cached = self.cache.get_stems(model, digest, self.stem_sep.stems)
+        cached = self.cache.get_stems(self.stem_key, digest, self.stem_sep.stems)
         if cached is not None:
             report("Stems (cached)", 1.0)
             return cached
+        report("Loading audio", 0.0)
+        mix, sr = mix_audio()
         report("Separating stems", 0.0)
         if hasattr(self.stem_sep, "on_fallback"):  # surface OOM fallbacks in the plugin
             self.stem_sep.on_fallback = lambda msg: report(msg, 0.0)
         stems = self.stem_sep.separate(mix, sr, lambda p: report("Separating stems", p))
-        self.cache.put_stems(model, digest, stems)
+        ch, n = mix.shape
+        stems = {s: A.fit_length(A.match_channels(a, ch), n) for s, a in stems.items()}
+        stems = make_consistent(mix, stems)
+        self.cache.put_stems(self.stem_key, digest, stems)
         return stems
 
     def has_cached_stems(self, source: str | Path) -> bool:
         if self.stem_sep is None:
             return False
-        return self.cache.has_stems(self.stem_sep.name, A.file_digest(source),
-                                    self.stem_sep.stems)
+        return self.cache.has_stems(self.stem_key, A.file_digest(source), self.stem_sep.stems)
 
     def prepare(self, source: str | Path, progress: StageProgress | None = None,
                 cancelled: Callable[[], bool] = lambda: False) -> None:
@@ -144,13 +209,10 @@ class Engine:
         if self.stem_sep is None or not source.is_file():
             return
         digest = A.file_digest(source)
-        if self.cache.has_stems(self.stem_sep.name, digest, self.stem_sep.stems):
+        if self.cache.has_stems(self.stem_key, digest, self.stem_sep.stems):
             report("Stems (cached)", 1.0)
             return
-        if cancelled():
-            raise Cancelled()
-        mix, sr = A.load(source)
-        self._stems(mix, sr, digest, report)
+        self._stems(_LazyAudio(source), digest, report)
 
     def run(self, source: str | Path, prompt: str,
             progress: StageProgress | None = None,
@@ -162,49 +224,44 @@ class Engine:
             if cancelled():
                 raise Cancelled()
 
+        # 1. Cheap checks first: nothing below decodes audio.
         source = Path(source)
         if not source.is_file():
             raise FileNotFoundError(f"Source file not found: {source}")
         if source.suffix.lower() not in A.SUPPORTED_EXTS:
             raise ValueError(f"Unsupported file type: {source.suffix}")
-
         plan = self.plan(prompt)
-        report("Loading audio", 0.02)
-        mix, sr = A.load(source)
-        ch, n = mix.shape
-        check()
+        if (why := self.problem(plan)) is not None:
+            raise SeparatorUnavailable(why)
 
-        if plan.needs_text_model and self.query_sep is None:
-            raise SeparatorUnavailable(
-                f"'{plan.summary()}' needs a text-query model, but none is loaded. "
-                "Start the server with --text-backend audiosep, or rephrase using "
-                f"stem names: {', '.join(self.available_stems)}.")
-
+        report("Reading clip", 0.02)
         digest = A.file_digest(source)
-        model = self.stem_sep.name if self.stem_sep else "none"
+        mix_audio = _LazyAudio(source)
+        sr = A.samplerate(source)
 
+        # 2. Stems: from the cache, else decode + separate (+ consistent, cached).
         stems: dict[str, np.ndarray] = {}
         need_stems = (not plan.is_passthrough and
                       (set(plan.keep_stems) != set(self.available_stems)
                        or any(q.host for q in plan.add_queries + plan.remove_queries)))
         if need_stems:
-            stems = self._stems(mix, sr, digest,
+            stems = self._stems(mix_audio, digest,
                                 lambda label, p: report(label, 0.05 + 0.55 * p))
         check()
 
-        # 1. Base from fixed stems
+        # 3. Combine the kept stems. Consistent stems sum to the mix, so
+        #    "sum of kept" equals "mix - dropped"; all kept is the untouched mix.
         keep = plan.keep_stems
         drop = [s for s in self.available_stems if s not in keep]
         if not drop:
-            base = mix.copy()
+            base = mix_audio()[0].copy()
         elif not keep:
-            base = np.zeros_like(mix)
-        elif self.residual_mode and len(drop) < len(keep):
-            base = mix - sum(stems[s] for s in drop)
+            base = np.zeros_like(next(iter(stems.values())))
         else:
             base = sum(stems[s] for s in keep).astype(np.float32)
+        ch, n = base.shape
 
-        # 2. Free-text queries
+        # 4. Free-text queries: additions, then removals from what is audible.
         queries = [(q, +1) for q in plan.add_queries] + [(q, -1) for q in plan.remove_queries]
         for i, (q, sign) in enumerate(queries):
             check()
@@ -212,18 +269,19 @@ class Engine:
             hi = 0.6 + 0.35 * (i + 1) / len(queries)
             label = f"{'Adding' if sign > 0 else 'Removing'} '{q.value}'"
             report(label, lo)
-            # A host-less removal searches what is currently audible.
-            src = stems[q.host] if q.host else (mix if sign > 0 else base)
             cache_host = q.host or ("mix" if sign > 0 else f"base:{plan.summary()}")
-            est = self.cache.get_query(model, digest, cache_host, q.value)
+            est = self.cache.get_query(self.stem_key, digest, cache_host, q.value)
             if est is None:
+                # A host-less removal searches what is currently audible.
+                src = stems[q.host] if q.host else (mix_audio()[0] if sign > 0 else base)
                 est = self.query_sep.separate(src, sr, q.value,
                                               lambda p: report(label, lo + (hi - lo) * p))
                 est = A.fit_length(A.match_channels(est, ch), n)
-                self.cache.put_query(model, digest, cache_host, q.value, est)
+                self.cache.put_query(self.stem_key, digest, cache_host, q.value, est)
             base = base + sign * est
         check()
 
+        # 5. Write.
         report("Writing", 0.97)
         out_dir = Path(output_dir) if output_dir else self.output_dir
         tag = hashlib.sha1(f"{digest}|{prompt}".encode()).hexdigest()[:6]

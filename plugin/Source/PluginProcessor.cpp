@@ -168,6 +168,7 @@ bool StemPromptProcessor::isBusesLayoutSupported (const BusesLayout& layouts) co
 void StemPromptProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
 {
     juce::ScopedNoDenormals noDenormals;
+    blocksProcessed.fetch_add (1, std::memory_order_relaxed);
     // Pass-through: input buffers are already the output buffers.
     for (auto ch = getTotalNumInputChannels(); ch < getTotalNumOutputChannels(); ++ch)
         buffer.clear (ch, 0, buffer.getNumSamples());

@@ -55,7 +55,8 @@ def detect_gpu_vendors() -> set[str]:
             names = subprocess.run(
                 ["powershell", "-NoProfile", "-Command",
                  "(Get-CimInstance Win32_VideoController).Name"],
-                capture_output=True, text=True, timeout=5).stdout
+                capture_output=True, text=True, timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
         elif sys.platform.startswith("linux"):
             from pathlib import Path
             ids = {p.read_text().strip() for p in Path("/sys/class/drm").glob("card*/device/vendor")}

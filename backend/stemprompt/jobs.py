@@ -24,6 +24,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .engine import Cancelled, Engine
+from .planner import PlanError
+from .separators import SeparatorUnavailable
+
+# Failures caused by the request (bad prompt, missing model or file), logged
+# without a traceback.
+EXPECTED_ERRORS = (PlanError, SeparatorUnavailable, FileNotFoundError)
 
 TERMINAL = {"done", "error", "cancelled"}
 PRIORITY = {"separate": 0, "prepare": 1}
@@ -74,6 +80,8 @@ class JobManager:
     def submit(self, source_path: str, prompt: str, output_dir: str | None = None) -> Job:
         # Validate the prompt up front so the plugin gets an immediate error.
         plan = self.engine.plan(prompt)
+        if (why := self.engine.problem(plan)) is not None:
+            raise PlanError(why)
         job = Job(id=uuid.uuid4().hex[:12], source_path=source_path, prompt=prompt,
                   output_dir=output_dir, plan_summary=plan.summary())
         return self._enqueue(job)
@@ -154,6 +162,10 @@ class JobManager:
                              result_path=str(res.output_path), finished=time.time())
             except Cancelled:
                 self._update(job_id, status="cancelled", stage="Cancelled",
+                             finished=time.time())
+            except EXPECTED_ERRORS as e:  # the user's input, not a bug: one log line
+                print(f"[stemprompt] job {job_id} failed: {e}", flush=True)
+                self._update(job_id, status="error", stage="Error", error=str(e),
                              finished=time.time())
             except Exception as e:  # report every failure to the plugin
                 traceback.print_exc()

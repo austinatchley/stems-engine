@@ -22,7 +22,7 @@ def test_keeps_selected_stems(engine, mix_file, tone):
     np.testing.assert_allclose(out, tone(100) + tone(55), atol=1e-5)
 
 
-def test_residual_mode_matches_sum(engine, mix_file, tone):
+def test_instrumental_drops_vocals(engine, mix_file, tone):
     _, out, _ = run(engine, mix_file, "instrumental")
     np.testing.assert_allclose(out, tone(100) + tone(55) + tone(440), atol=1e-5)
 
@@ -160,3 +160,64 @@ def test_cancel_interrupts_running_separation(tmp_path, mix_file):
         eng.run(mix_file, "drums", cancelled=lambda: len(chunks_done) >= 3)
     assert len(chunks_done) == 3
     assert not eng.has_cached_stems(mix_file)  # partial work is never cached
+
+
+# ---------------------------------------------------------------- consistency, order of events
+
+class LeakyStemSep(FakeStemSep):
+    """Like a real separator: its stems miss part of the mix (here 20 %)."""
+    name = "leaky"
+
+    def separate(self, audio, sr, progress=None):
+        return {s: 0.8 * a for s, a in super().separate(audio, sr, progress).items()}
+
+
+def test_stems_are_made_mixture_consistent(tmp_path, mix_file, tone):
+    eng = Engine(LeakyStemSep(), None, tmp_path / "c", tmp_path / "o")
+    mix = sum(tone(f) for f in STEM_FREQS.values())
+    share = 0.2 * mix / 4  # the missing fifth, shared equally
+    outs = {s: run(eng, mix_file, s)[1] for s in ("drums", "bass", "other", "vocals")}
+    np.testing.assert_allclose(outs["drums"], 0.8 * tone(100) + share, atol=1e-5)
+    np.testing.assert_allclose(sum(outs.values()), mix, atol=1e-5)
+    # "sum of kept" and "mix - dropped" agree once the stems are consistent
+    _, inst, _ = run(eng, mix_file, "instrumental")
+    np.testing.assert_allclose(inst, mix - outs["vocals"], atol=1e-5)
+
+
+def test_cache_key_includes_separator_settings(tmp_path, mix_file):
+    a, b = FakeStemSep(), FakeStemSep()
+    a.cache_id, b.cache_id = "fake_shifts1", "fake_shifts2"
+    Engine(a, None, tmp_path / "c", tmp_path / "o").run(mix_file, "drums")
+    Engine(b, None, tmp_path / "c", tmp_path / "o").run(mix_file, "drums")
+    assert (a.calls, b.calls) == (1, 1)  # different settings: no stale reuse
+
+
+def test_cache_writes_leave_no_temp_files(engine, mix_file):
+    run(engine, mix_file, "drums without the kick")
+    assert not list(engine.cache.root.rglob("*.tmp"))
+
+
+def test_cached_job_does_not_decode_the_clip(engine, mix_file, monkeypatch):
+    run(engine, mix_file, "vocals")
+    calls = []
+    orig = A.load
+    monkeypatch.setattr(A, "load", lambda p: calls.append(p) or orig(p))
+    run(engine, mix_file, "drums and bass")
+    assert mix_file not in calls  # (run() itself reads the output back)
+
+
+def test_unrunnable_prompt_fails_before_any_audio_work(tmp_path, mix_file, monkeypatch):
+    eng = Engine(FakeStemSep(), None, tmp_path / "c", tmp_path / "o")
+    monkeypatch.setattr(A, "load", lambda p: pytest.fail("decoded audio"))
+    with pytest.raises(SeparatorUnavailable, match="Free-text queries"):
+        eng.run(mix_file, "chipmunk vocals")
+    assert eng.stem_sep.calls == 0
+
+
+def test_http_rejects_unrunnable_prompt_up_front(tmp_path, mix_file):
+    c = TestClient(create_app(Engine(FakeStemSep(), None, tmp_path / "c", tmp_path / "o")))
+    p = c.post("/plan", json={"prompt": "chipmunk vocals"}).json()
+    assert p["runnable"] is False and "Free-text queries" in p["problem"]
+    assert c.post("/plan", json={"prompt": "drums"}).json()["runnable"] is True
+    r = c.post("/jobs", json={"source_path": str(mix_file), "prompt": "chipmunk vocals"})
+    assert r.status_code == 400 and "stem names" in r.json()["detail"]

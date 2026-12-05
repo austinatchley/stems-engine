@@ -35,7 +35,11 @@ Result launch (const AppSettings& s)
     juce::StringArray cmd { s.python.getFullPathName(), "-m", "stemprompt.server", "--detach",
                             "--port", juce::String (s.port),
                             "--quality", s.quality,
-                            "--log-file", AppSettings::logFile().getFullPathName() };
+                            "--log-file", AppSettings::logFile().getFullPathName(),
+                            // Stop by itself: ~2 min after FL closes (no heartbeats),
+                            // or after 10 min with no separation. Relaunched on demand.
+                            "--exit-without-client", "120",
+                            "--idle-exit", "600" };
     if (s.threads > 0)
         cmd.addArray ({ "--threads", juce::String (s.threads) });
 

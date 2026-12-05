@@ -6,6 +6,7 @@
     POST   /jobs              {"source_path", "prompt", "output_dir"?} -> 202 job
     GET    /jobs/{id}         -> job status/progress/result_path
     DELETE /jobs/{id}         -> request cancellation
+    POST   /heartbeat         -> "a plugin is still loaded" (see lifetime.py)
     POST   /shutdown          -> stop the server (used by the plugin's settings panel)
 
 Startup order: the port is bound first and the model loads in a background
@@ -21,12 +22,13 @@ import threading
 from pathlib import Path
 from typing import Callable
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel
 
 from . import __version__
 from .engine import Engine
 from .jobs import JobManager
+from .lifetime import Lifetime
 from .planner import PlanError
 from .separators import SeparatorUnavailable
 
@@ -69,6 +71,10 @@ class Runtime:
         self.jobs: JobManager | None = None
         self.info: dict = {}
         self.on_shutdown: Callable[[], None] | None = None
+        self.lifetime = Lifetime()  # off unless main() is given the flags
+
+    def busy(self) -> bool:
+        return self.jobs is not None and self.jobs.busy()
 
     def ready(self, engine: Engine, info: dict | None = None) -> None:
         self.info.update(info or {})
@@ -87,6 +93,11 @@ def create_app(engine: Engine | None = None, info: dict | None = None,
     if engine is not None:
         rt.ready(engine, info)
     app.state.runtime = rt
+
+    @app.middleware("http")
+    async def count_contact(request: Request, call_next):
+        rt.lifetime.contact()  # any request means a plugin (or a person) is around
+        return await call_next(request)
 
     def need_ready() -> tuple[Engine, JobManager]:
         if rt.status == "error":
@@ -151,6 +162,10 @@ def create_app(engine: Engine | None = None, info: dict | None = None,
             raise HTTPException(404, "Unknown job")
         return job.to_dict()
 
+    @app.post("/heartbeat")
+    def heartbeat():
+        return {"status": rt.status}  # the middleware already recorded the contact
+
     @app.post("/shutdown", status_code=202)
     def shutdown():
         if rt.on_shutdown is None:
@@ -188,6 +203,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--register", action="store_true",
                    help="Record this Python/venv so the plugin can start the server by "
                         "itself, then exit. Also done automatically on every server start.")
+    p.add_argument("--exit-without-client", type=float, default=0, metavar="SECONDS",
+                   help="Stop when no request (plugin heartbeat) arrives for this long. "
+                        "0 = never. The plugin passes 120.")
+    p.add_argument("--idle-exit", type=float, default=0, metavar="SECONDS",
+                   help="Stop after this long with no job queued or running. 0 = never. "
+                        "The plugin passes 600.")
     p.add_argument("--log-file", type=Path, default=None,
                    help="With --detach: where the background server writes its log")
     # Development only: stand-in separators, no torch/model needed.
@@ -277,6 +298,13 @@ def main(argv: list[str] | None = None) -> None:
     def request_exit():
         server.should_exit = True
     rt.on_shutdown = request_exit
+
+    rt.lifetime = Lifetime(args.exit_without_client, args.idle_exit)
+    if rt.lifetime.enabled:
+        def stop(reason: str):
+            print(f"[stemprompt] stopping: {reason}", flush=True)
+            request_exit()
+        rt.lifetime.watch(rt.busy, stop)
 
     def set_stage(stage: str):
         rt.stage = stage

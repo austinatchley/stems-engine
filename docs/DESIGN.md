@@ -369,8 +369,14 @@ picks up the current status.
    until ready. Load failures come back with the server's message.
 3. **Several plugin instances** share one server. A second launch sees the
    port answering and does nothing.
-4. **The server keeps running** after FL closes, so the model stays warm for
-   next time. Stop it from Settings.
+4. **The server stops by itself** (`lifetime.py`). The plugin launches it with
+   `--exit-without-client 120 --idle-exit 600`. Every loaded plugin instance
+   sends `POST /heartbeat` every 30 s, even with its window closed, so the server
+   exits ~2 min after FL closes. It also exits after 10 min with no job queued
+   or running, which frees the GPU mid-session; the footer then reads "Server
+   asleep", and dropping a clip or pressing Separate starts it again (~10 s
+   model load). A running job always keeps it alive. A server started by hand
+   has both clocks off and runs until stopped (Settings, or `POST /shutdown`).
 
 **Finding the backend.** The user never enters a Python path. The backend
 registers itself: `stemprompt-server --register`, and also every server

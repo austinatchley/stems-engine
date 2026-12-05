@@ -174,6 +174,14 @@ void StemPromptEditor::showServerInfo (const ServerControl::Health& h)
     if (! h.reachable)
     {
         const auto cfg = processor.getSettings();
+        if (cfg.canLaunch() && cfg.autoStart)
+        {
+            // Normal: the server stops itself when idle and starts on demand.
+            serverLabel.setColour (juce::Label::textColourId, textDim);
+            serverLabel.setText ("Server asleep: it starts when you drop a clip or press Separate",
+                                 juce::dontSendNotification);
+            return;
+        }
         serverLabel.setColour (juce::Label::textColourId, errorCol);
         serverLabel.setText (cfg.canLaunch() ? "Server not running: start it in Settings"
                                              : "Backend not installed: see Settings",

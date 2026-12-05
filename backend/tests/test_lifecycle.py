@@ -125,3 +125,29 @@ def test_load_failure_is_reported_not_fatal(tmp_path):
         assert code == 503 and "failed to start" in body["detail"]
     finally:
         call(port, "/shutdown", {}, "POST")
+
+
+
+def test_launch_that_loses_the_port_race_reports_the_winner(tmp_path, monkeypatch, capsys):
+    """Opening the window and dropping a clip can launch at the same moment. The
+    loser's server exits (port taken) before the winner answers /health; the
+    loser must report the winner's server, not a failure with a log dump."""
+    from stemprompt import launcher
+
+    answers = iter([None])  # first check: nothing running yet; after that, the winner
+    monkeypatch.setattr(launcher, "health",
+                        lambda port: next(answers, {"status": "loading", "pid": 42}))
+    monkeypatch.setattr(launcher, "port_in_use", lambda port: False)
+
+    class LostRace:  # our server already exited: bind failed
+        pid, returncode = 1, 1
+
+        def __init__(self, *a, **kw):
+            pass
+
+        def poll(self):
+            return 1
+    monkeypatch.setattr(launcher.subprocess, "Popen", LostRace)
+
+    assert launcher.detach([], 1, tmp_path / "server.log") == 0
+    assert "already running" in capsys.readouterr().out

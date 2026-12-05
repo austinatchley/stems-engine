@@ -289,12 +289,12 @@ picks up the current status.
   6650 XT (8 GB) | htdemucs_ft", "CPU mode (8 threads) | htdemucs", or
   "Server not set up: open Settings".
 - **Settings panel** (overlay):
-  - Python path, with Browse and Detect. Detect looks for
-    `~/stems-engine/backend/.venv-rocm|.venv-cuda|.venv-cpu|.venv` and the
-    community ROCm venv.
+  - Backend: read-only, shows which Python was found, or "Not installed"
+    with the one command to run. There is no Python path setting
+    (see "Finding the backend" below).
   - Quality, CPU threads, port, and "start the server automatically".
   - Start/restart, Stop and Open log buttons.
-  - It opens by itself on first run, when no Python is set.
+
 
 ### 5.2b Server lifecycle from the plugin
 
@@ -309,6 +309,16 @@ picks up the current status.
    port answering and does nothing.
 4. **The server keeps running** after FL closes, so the model stays warm for
    next time. Stop it from Settings.
+
+**Finding the backend.** The user never enters a Python path. The backend
+registers itself: `stemprompt-server --register`, and also every server
+start, writes `server.json` (`{python, version, backend_dir}`) into the
+plugin's settings folder below (`registration.py`). The plugin reads it on
+every launch attempt (`AppSettings::resolvePython`), so installing or
+switching venvs takes effect without restarting FL. If there's no
+registration, it falls back to the venvs the setup docs create:
+`~/stems-engine/backend/.venv-rocm|.venv-cuda|.venv-cpu|.venv`, and the
+community ROCm venv.
 
 Machine-wide settings (`AppSettings`, a JUCE `PropertiesFile`) are stored at:
 - Windows: `%APPDATA%\StemPrompt\StemPrompt.settings`
@@ -370,8 +380,9 @@ cmake --build build --config Release
 ```
 
 After installing the plugin, open it in FL: Settings opens on first run.
-Pick the venv's `python.exe` (or click Detect) and click "Start / restart
-server". From then on, opening the plugin starts the server automatically.
+Run `stemprompt-server --register` once from the backend's venv; after that,
+opening the plugin starts the server automatically. Nothing to configure in
+the plugin.
 
 Headless check of the plugin's job and server-control code:
 ```bash
@@ -379,7 +390,7 @@ cmake -B build -DSTEMPROMPT_BUILD_SMOKE_TEST=ON && cmake --build build --target 
 # against a running server on 47800:
 build/stemprompt_smoke_artefacts/Release/stemprompt_smoke loop.wav "drums without the kick"
 # or let it launch one, like the plugin does:
-build/stemprompt_smoke_artefacts/Release/stemprompt_smoke loop.wav "drums" 47800 path/to/venv/python
+build/stemprompt_smoke_artefacts/Release/stemprompt_smoke loop.wav "drums" 47800 --autostart
 ```
 UI work without real models: `stemprompt-server --dev-fake-separators`
 (hidden flag) serves sine-wave stand-ins instantly.

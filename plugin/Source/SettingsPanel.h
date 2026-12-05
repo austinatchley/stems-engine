@@ -3,8 +3,10 @@
 #include <juce_gui_extra/juce_gui_extra.h>
 #include "PluginProcessor.h"
 
-// Overlay inside the editor: Python path, quality, threads, port, auto-start,
-// and server start/stop. Changes are saved machine-wide (all projects).
+// Overlay inside the editor: quality, threads, port, auto-start, and server
+// start/stop. Changes are saved machine-wide (all projects). Which Python runs
+// the server is not a setting: the backend registers itself (see AppSettings),
+// and this panel only shows what was found.
 class SettingsPanel : public juce::Component
 {
 public:
@@ -24,13 +26,10 @@ private:
     void stopServer();
 
     StemPromptProcessor& processor;
-    std::unique_ptr<juce::FileChooser> chooser;
 
     juce::Label heading { {}, "Settings" };
-    juce::Label pythonLabel { {}, "Python" };
-    juce::TextEditor pythonBox;
-    juce::TextButton browseButton { "Browse..." }, detectButton { "Detect" };
-    juce::Label pythonHint;
+    juce::Label backendLabel { {}, "Backend" };
+    juce::Label backendInfo;
 
     juce::Label qualityLabel { {}, "Quality" };
     juce::ComboBox qualityBox;

@@ -21,8 +21,8 @@ Health checkHealth (const AppSettings& s, int timeoutMs)
 juce::String notRunningMessage (const AppSettings& s)
 {
     if (! s.canLaunch())
-        return "StemPrompt server isn't running and no Python is set. Open Settings and "
-               "choose the python.exe of your stems-engine venv.";
+        return "StemPrompt's Python backend isn't installed for this user. Install it "
+               "(see the setup guide), then run once: stemprompt-server --register";
     return "StemPrompt server isn't running at " + s.serverUrl()
          + ". Start it in Settings, or turn on auto-start.";
 }

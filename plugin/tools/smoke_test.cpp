@@ -1,10 +1,12 @@
 // Headless check of the plugin's JobRunner + ServerControl against a real server.
 //
-//   stemprompt_smoke <audio file> "<prompt>" [port] [python]
+//   stemprompt_smoke <audio file> "<prompt>" [port] [--autostart]
 //
-// With [python], auto-start is on: if no server is listening on [port], the
-// runner launches `<python> -m stemprompt.server --detach` exactly like the
-// plugin does, waits for the model to load, then runs the job.
+// With --autostart, if no server is listening on [port], the runner launches
+// the backend exactly like the plugin does: it finds Python through the
+// backend's registration (server.json from `stemprompt-server --register`),
+// runs `<python> -m stemprompt.server --detach`, waits for the model to load,
+// then runs the job.
 // server yourself with --dev-fake-separators.
 #include <juce_events/juce_events.h>
 #include "../Source/JobRunner.h"
@@ -13,15 +15,14 @@ int main (int argc, char** argv)
 {
     if (argc < 3)
     {
-        std::cerr << "usage: stemprompt_smoke <audio file> \"<prompt>\" [port] [python]\n";
+        std::cerr << "usage: stemprompt_smoke <audio file> \"<prompt>\" [port] [--autostart]\n";
         return 2;
     }
     juce::ScopedJuceInitialiser_GUI init;  // message manager for ChangeBroadcaster
 
     AppSettings cfg;
     cfg.port = argc > 3 ? juce::String (argv[3]).getIntValue() : 47800;
-    cfg.python = argc > 4 ? juce::File (juce::String::fromUTF8 (argv[4])) : juce::File();
-    cfg.autoStart = cfg.python.existsAsFile();
+    cfg.autoStart = argc > 4 && juce::String (argv[4]) == "--autostart";
 
     JobRunner runner;
     runner.setSettings (cfg);

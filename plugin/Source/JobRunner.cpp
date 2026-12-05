@@ -97,7 +97,8 @@ void JobRunner::run()
         prompt = pendingPrompt;
     }
 
-    const auto cfg = getSettings();
+    auto cfg = getSettings();
+    cfg.python = AppSettings::resolvePython (&cfg.pythonSource);
     BackendClient client (cfg.serverUrl());
     auto fail = [this] (const juce::String& msg)
     {

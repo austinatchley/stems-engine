@@ -5,6 +5,7 @@ import os
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -12,6 +13,9 @@ from pathlib import Path
 import pytest
 
 BACKEND = Path(__file__).resolve().parents[1]
+# Servers register themselves on start (server.json in the user's config dir).
+# Point HOME/APPDATA at a throwaway folder so tests never touch the real one.
+FAKE_HOME = tempfile.mkdtemp(prefix="stemprompt-test-home-")
 
 
 def free_port() -> int:
@@ -32,7 +36,8 @@ def call(port, path, body=None, method=None):
 
 
 def run_cli(*args, timeout=90):
-    env = dict(os.environ, PYTHONPATH=str(BACKEND))
+    env = dict(os.environ, PYTHONPATH=str(BACKEND), HOME=FAKE_HOME,
+               APPDATA=str(Path(FAKE_HOME) / "AppData"), USERPROFILE=FAKE_HOME)
     return subprocess.run([sys.executable, "-m", "stemprompt.server", *args],
                           capture_output=True, text=True, timeout=timeout, env=env, cwd=BACKEND)
 

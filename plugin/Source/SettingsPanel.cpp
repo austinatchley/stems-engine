@@ -18,57 +18,12 @@ SettingsPanel::SettingsPanel (StemPromptProcessor& p) : processor (p)
     heading.setColour (juce::Label::textColourId, accent);
     addAndMakeVisible (heading);
 
-    for (auto* l : { &pythonLabel, &qualityLabel, &threadsLabel, &portLabel })
+    for (auto* l : { &backendLabel, &qualityLabel, &threadsLabel, &portLabel })
         addAndMakeVisible (l);
 
-    pythonBox.setTextToShowWhenEmpty ("path to python.exe in your stems-engine venv", textDim);
-    addAndMakeVisible (pythonBox);
-
-    browseButton.onClick = [this]
-    {
-        const auto start = juce::File (pythonBox.getText()).existsAsFile()
-                               ? juce::File (pythonBox.getText()).getParentDirectory()
-                               : juce::File::getSpecialLocation (juce::File::userHomeDirectory);
-       #if JUCE_WINDOWS
-        const juce::String pattern = "python.exe";
-       #else
-        const juce::String pattern = "*";
-       #endif
-        chooser = std::make_unique<juce::FileChooser> ("Choose the venv's Python", start, pattern);
-        chooser->launchAsync (juce::FileBrowserComponent::openMode
-                                  | juce::FileBrowserComponent::canSelectFiles,
-                              [this] (const juce::FileChooser& fc)
-                              {
-                                  if (fc.getResult().existsAsFile())
-                                      pythonBox.setText (fc.getResult().getFullPathName());
-                              });
-    };
-    addAndMakeVisible (browseButton);
-
-    detectButton.onClick = [this]
-    {
-        if (auto f = AppSettings::detectPython(); f.existsAsFile())
-        {
-            pythonBox.setText (f.getFullPathName());
-            setStatus ("Found " + f.getFullPathName());
-        }
-        else
-        {
-            setStatus ("No venv found in the usual places (e.g. ~/stems-engine/backend/.venv-rocm). "
-                       "Use Browse.", true);
-        }
-    };
-    addAndMakeVisible (detectButton);
-
-   #if JUCE_WINDOWS
-    pythonHint.setText ("e.g. C:\\Users\\you\\stems-engine\\backend\\.venv-rocm\\Scripts\\python.exe",
-                        juce::dontSendNotification);
-   #else
-    pythonHint.setText ("e.g. ~/stems-engine/backend/.venv/bin/python", juce::dontSendNotification);
-   #endif
-    pythonHint.setFont (juce::FontOptions (12.0f));
-    pythonHint.setColour (juce::Label::textColourId, textDim);
-    addAndMakeVisible (pythonHint);
+    backendInfo.setFont (juce::FontOptions (12.5f));
+    backendInfo.setJustificationType (juce::Justification::centredLeft);
+    addAndMakeVisible (backendInfo);
 
     for (int i = 0; i < qualityNames.size(); ++i)
         qualityBox.addItem (qualityNames[i], i + 1);
@@ -107,22 +62,37 @@ SettingsPanel::SettingsPanel (StemPromptProcessor& p) : processor (p)
 void SettingsPanel::refreshFromSettings()
 {
     const auto s = processor.getSettings();
-    pythonBox.setText (s.python.getFullPathName(), false);
+    if (s.canLaunch())
+    {
+        backendInfo.setColour (juce::Label::textColourId, textDim);
+        backendInfo.setText ((s.pythonSource == "registered" ? "Installed: " : "Found: ")
+                                 + s.python.getFullPathName(),
+                             juce::dontSendNotification);
+        backendInfo.setTooltip (s.pythonSource == "registered"
+                                    ? "Registered by the backend in " + AppSettings::registrationFile().getFullPathName()
+                                    : "No registration found; using a venv in a standard location.");
+    }
+    else
+    {
+        backendInfo.setColour (juce::Label::textColourId, errorCol);
+        backendInfo.setText ("Not installed", juce::dontSendNotification);
+        backendInfo.setTooltip ({});
+    }
     qualityBox.setSelectedItemIndex (juce::jmax (0, qualityIds.indexOf (s.quality)), juce::dontSendNotification);
     threadsBox.setSelectedId (s.threads > 0 ? s.threads + 1 : 1, juce::dontSendNotification);
     portBox.setText (juce::String (s.port), false);
     autoStartToggle.setToggleState (s.autoStart, juce::dontSendNotification);
     setStatus (s.canLaunch()
                    ? juce::String()
-                   : "First-time setup: choose the Python inside the venv you created for "
-                     "stems-engine (Detect finds the usual locations), then click "
-                     "\"Start / restart server\". Setup guide: docs/AMD_ROCM_WINDOWS.md in the repo.");
+                   : "The Python backend hasn't been installed for this user yet. Follow the "
+                     "setup guide in the stems-engine repo; its last step, "
+                     "\"stemprompt-server --register\", connects it to this plugin. "
+                     "No restart of FL needed.");
 }
 
 AppSettings SettingsPanel::collect() const
 {
-    AppSettings s;
-    s.python    = juce::File (pythonBox.getText().trim().unquoted());
+    auto s = processor.getSettings();  // keeps the resolved python
     s.quality   = qualityIds[juce::jmax (0, qualityBox.getSelectedItemIndex())];
     s.threads   = threadsBox.getSelectedId() > 1 ? threadsBox.getSelectedId() - 1 : 0;
     s.port      = juce::jlimit (1024, 65535, portBox.getText().getIntValue() > 0 ? portBox.getText().getIntValue() : 47800);
@@ -136,8 +106,7 @@ void SettingsPanel::applyAndClose()
     const auto after = collect();
     processor.applySettings (after);
 
-    const bool needsRestart = after.quality != before.quality || after.threads != before.threads
-                           || after.python != before.python;
+    const bool needsRestart = after.quality != before.quality || after.threads != before.threads;
     if (needsRestart && after.port == before.port)
     {
         // Only matters if a server is running with the old options.
@@ -153,7 +122,7 @@ void SettingsPanel::applyAndClose()
                     return;
                 if (running)
                     safe->setStatus ("Saved. Click \"Start / restart server\" to apply the new "
-                                     "Python/quality/threads, or Done again to keep the running server.");
+                                     "quality/threads, or Done again to keep the running server.");
                 else if (safe->onClose)
                     safe->onClose();
             });
@@ -248,14 +217,9 @@ void SettingsPanel::resized()
     auto row = [&r] (int h) { auto x = r.removeFromTop (h); r.removeFromTop (6); return x; };
     const int labelW = 90;
 
-    auto py = row (28);
-    pythonLabel.setBounds (py.removeFromLeft (labelW));
-    detectButton.setBounds (py.removeFromRight (70));
-    py.removeFromRight (6);
-    browseButton.setBounds (py.removeFromRight (80));
-    py.removeFromRight (6);
-    pythonBox.setBounds (py);
-    pythonHint.setBounds (row (16).withTrimmedLeft (labelW));
+    auto be = row (24);
+    backendLabel.setBounds (be.removeFromLeft (labelW));
+    backendInfo.setBounds (be);
 
     auto q = row (26);
     qualityLabel.setBounds (q.removeFromLeft (labelW));

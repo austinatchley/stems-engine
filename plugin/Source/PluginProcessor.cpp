@@ -191,6 +191,10 @@ void StemPromptProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 {
     juce::ScopedNoDenormals noDenormals;
     blocksProcessed.fetch_add (1, std::memory_order_relaxed);
+    if (auto* ph = getPlayHead())
+        if (auto pos = ph->getPosition())
+            if (auto bpm = pos->getBpm())
+                hostBpm.store (*bpm, std::memory_order_relaxed);
     // Pass-through: input buffers are already the output buffers.
     for (auto ch = getTotalNumInputChannels(); ch < getTotalNumOutputChannels(); ++ch)
         buffer.clear (ch, 0, buffer.getNumSamples());

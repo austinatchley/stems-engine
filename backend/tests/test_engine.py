@@ -249,3 +249,27 @@ def test_plan_reports_missing_pitch_library(engine, monkeypatch):
     monkeypatch.setattr(FX, "missing_dependency", lambda names: "python-stretch")
     plan = engine.plan("chipmunk vocals")
     assert "python-stretch" in engine.problem(plan)
+
+
+@pytest.mark.parametrize("prompt,factor", [
+    ("slowed vocals and drums", 1 / 0.8),  # drums untouched, padded with silence
+    ("sped up", 1 / 1.25),                 # shorter than the clip: no silent tail
+    ("vocals double time", 0.5),
+    ("sped up vocals and drums", 1.0),     # the untouched drums are the longest part
+    ("sped up pad", 1 / 1.25),             # a text query on its own
+])
+def test_tempo_effect_changes_the_length(engine, mix_file, prompt, factor):
+    pytest.importorskip("python_stretch")
+    res, out, _ = run(engine, mix_file, prompt)
+    assert out.shape[1] == res.num_samples == round(SR * factor)
+    assert res.plan.length_factor == pytest.approx(factor)
+
+
+def test_plan_reports_result_length(tmp_path, mix_file):
+    c = TestClient(create_app(Engine(FakeStemSep(), None, tmp_path / "c", tmp_path / "o")))
+    p = c.post("/plan", json={"prompt": "beat at 120 bpm", "bpm": 60,
+                              "source_path": str(mix_file)}).json()
+    assert p["length_factor"] == 0.5
+    assert p["summary"].endswith("; result 0.5 s, 0.5 s shorter")
+    bad = c.post("/plan", json={"prompt": "beat at 120 bpm"})
+    assert bad.status_code == 400 and "tempo" in bad.json()["detail"]

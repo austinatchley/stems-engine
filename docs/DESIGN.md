@@ -71,8 +71,8 @@ plugin shows `detail` as-is, so messages are written for musicians.
 |---|---|---|---|
 | GET | `/health` | – | `{status: loading\|ok\|error, stage, error, version, pid, device, backend, gpu, vram_gb, profile, gpu_hint}`; when ok also `stems[], stem_model, text_model, output_dir, queued` |
 | POST | `/prepare` | `{source_path}` | 202 + Job (`kind: "prepare"`). Pre-separates stems; duplicates merged |
-| POST | `/plan` | `{prompt}` | Plan dict incl. `summary`, `runnable`, `problem`, `stem_fx` (dry run, no audio) |
-| POST | `/jobs` | `{source_path, prompt, output_dir?}` | 202 + Job |
+| POST | `/plan` | `{prompt, bpm?, source_path?}` | Plan dict incl. `summary`, `runnable`, `problem`, `stem_fx`, `length_factor` (dry run, no audio). `bpm` is the DAW's tempo; with `source_path` the summary also says how long the result is |
+| POST | `/jobs` | `{source_path, prompt, output_dir?, bpm?}` | 202 + Job |
 | GET | `/jobs/{id}` | – | Job |
 | DELETE | `/jobs/{id}` | – | Job (cancel requested) |
 | POST | `/shutdown` | – | 202; the server exits (used by the plugin's Settings panel) |
@@ -122,6 +122,10 @@ Plan(keep_stems=[...],                     # subset of the Demucs stems
   into "drums" and "reverb") attaches to the item before it, or to the next
   item if nothing came before; if nothing is named at all ("chipmunk") it goes
   on everything kept. Effects on excluded items are ignored.
+- **Key changes skip grouped drums.** A transposition (`pitch±N`) that reaches
+  the drums through a group ("instrumental up 2 semitones", "beat", nothing
+  named) leaves them alone; "drums up 2 semitones" pitches them. Character
+  effects (chipmunk, deep) and tempo changes always include the drums.
 
 - **Tokenizing.** The prompt is split on marker words. Exclude markers
   (`except, without, minus, no, but not, remove, mute, …`) switch to
@@ -175,7 +179,7 @@ adding for prompts like "the part that comes in at the drop".
    key includes the plan summary, since what it searches depends on the
    plan. The source is decoded here only on a cache miss that needs the mix.
 7. **Write** a **32-bit float WAV** with the same rate, channels and length
-   as the source, so the result lines up sample-for-sample when dropped at
+   as the source (tempo effects excepted, §4.2b), so the result lines up sample-for-sample when dropped at
    the clip's start. Float means summing and subtracting can't clip, and
    levels match the original. Name: `<source>__<prompt-slug>__<hash6>.wav`
    in the output dir. Every result gets a new name, so FL never plays a
@@ -218,16 +222,24 @@ removals ("chipmunk drums without the kick") happen *before* the effects, so
 they cancel the sound the stem really contains; a host-less removal combined
 with effects is refused by `problem()`. Added queries get their own chain.
 
-Every effect keeps the clip's length and sample alignment: nothing changes
-time ("slowed" is out), and reverb tails stop at the clip's end. Effects
+Every effect except tempo keeps the clip's length and sample alignment, and
+reverb tails stop at the end of the audio. Tempo effects change the length on
+purpose. Parts all start at 0, the shorter ones are padded with silence, and
+the result is as long as its longest part (`Plan.length_factor`), so "slowed
+vocals and drums" keeps the drums in place. "At 150 bpm" assumes the clip is at
+the DAW's tempo, which the plugin reads from the host and sends as `bpm`;
+"from 140 to 150 bpm" overrides it. Effects
 are cheap next to Demucs (about 3.5 s for pitch on a full song, about 1 s for
 the rest), so their output isn't cached.
 
 | Effect | Words (examples) | What it does |
 |---|---|---|
-| `chipmunk` | chipmunk, helium, up an octave, pitched up | +12 semitones, formants move with the pitch |
-| `deep` | deep, demon, down an octave, pitched down | −12 semitones, formants move with the pitch |
-| `pitch±N` | up 3 semitones, down two half steps, -5 st | ±N semitones (at most 24) |
+| `slowed` / `spedup` | slowed, screwed / sped up, nightcore | tape-style 0.8x / 1.25x: pitch and tempo together |
+| `speed<r>` | half time, double time, 75% speed, 10% faster, 1.5x slower | new tempo, same pitch (0.25x to 4x) |
+| `bpm<a>to<b>` | at 150 bpm, from 140 to 150 bpm | new tempo, same pitch |
+| `chipmunk` | chipmunk, helium, pitched up | +12 semitones, formants move with the pitch |
+| `deep` | deep, demon, pitched down | −12 semitones, formants move with the pitch |
+| `pitch±N` | up 3 semitones, down a whole step, up a fifth, an octave lower, -5 st | key change of ±N semitones (at most 24) |
 | `telephone` | telephone, phone | 300–3400 Hz band-pass, light drive |
 | `radio` | radio, megaphone, walkie talkie | 500–4500 Hz band-pass, more drive |
 | `muffled` | muffled, underwater, behind a wall | 700 Hz low-pass |
@@ -236,11 +248,11 @@ the rest), so their output isn't cached.
 | `distorted` | distorted, overdriven, saturated, fuzz | tanh drive |
 | `reverb` | reverb, wet, hall, spacey | synthetic 2.2 s room, 35 % wet |
 
-A chain always runs in a fixed order (pitch, then tone, then reverb), so the
+A chain always runs in a fixed order (tempo, pitch, tone, then reverb), so the
 word order doesn't matter. Tone effects bring the level back near the input's,
 so "telephone vocals" isn't just quieter vocals.
 
-Pitch uses Signalsmith Stretch through `python-stretch` (MIT, wheels for
+Pitch and tempo (not tape) use Signalsmith Stretch through `python-stretch` (MIT, wheels for
 Windows, macOS and Linux). Its output has the input's length with the latency
 compensated (checked against a transient). A plain transpose moves the
 formants with the pitch, which is the chipmunk/demon sound. A

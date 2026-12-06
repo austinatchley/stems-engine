@@ -35,8 +35,9 @@ public:
     void setSettings (const AppSettings&);
     AppSettings getSettings() const;
 
-    // Message thread. Returns false if a job is already running.
-    bool start (const juce::File& source, const juce::String& prompt);
+    // Message thread. Returns false if a job is already running. `bpm` is the
+    // host tempo (0 = unknown), for prompts like "at 150 bpm".
+    bool start (const juce::File& source, const juce::String& prompt, double bpm = 0.0);
     void cancel();
 
     JobStatus getStatus() const;
@@ -51,6 +52,7 @@ private:
     AppSettings settings;
     juce::File pendingSource;
     juce::String pendingPrompt;
+    double pendingBpm = 0.0;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (JobRunner)
 };

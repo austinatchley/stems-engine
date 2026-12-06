@@ -10,9 +10,24 @@ from conftest import SR
 @pytest.mark.parametrize("term,names,rest", [
     ("chipmunk vocals", ("chipmunk",), "vocals"),
     ("vocals chipmunked", ("chipmunk",), "vocals"),
-    ("vocals up an octave", ("chipmunk",), "vocals"),
+    ("vocals up an octave", ("pitch+12",), "vocals"),
+    ("vocals up a fifth", ("pitch+7",), "vocals"),
+    ("vocals a minor third higher", ("pitch+3",), "vocals"),
+    ("vocals down a whole step", ("pitch-2",), "vocals"),
+    ("vocals up 2 steps", ("pitch+4",), "vocals"),
+    ("vocals transposed down a perfect fourth", ("pitch-5",), "vocals"),
+    ("vocals octave down", ("pitch-12",), "vocals"),
+    ("slowed vocals", ("slowed",), "vocals"),
+    ("nightcore", ("spedup",), ""),
+    ("drums at half time", ("speed0.5",), "drums"),
+    ("drums double time", ("speed2",), "drums"),
+    ("beat at 75% speed", ("speed0.75",), "beat"),
+    ("beat 10% faster", ("speed1.1",), "beat"),
+    ("beat 1.5x slower", ("speed0.666667",), "beat"),
+    ("beat from 140 to 150 bpm", ("bpm140to150",), "beat"),
+    ("beat 140 -> 150 bpm", ("bpm140to150",), "beat"),
     ("vocals pitched up", ("chipmunk",), "vocals"),
-    ("vocals an octave lower", ("deep",), "vocals"),
+    ("vocals an octave lower", ("pitch-12",), "vocals"),
     ("demon vocals", ("deep",), "vocals"),
     ("vocals up 3 semitones", ("pitch+3",), "vocals"),
     ("vocals down two half steps", ("pitch-2",), "vocals"),
@@ -32,6 +47,37 @@ def test_extract(term, names, rest):
 def test_extract_rejects_huge_shift():
     with pytest.raises(ValueError):
         FX.extract("vocals up 3 octaves")
+
+
+def test_target_bpm_uses_the_daws_tempo():
+    assert FX.extract("beat at 150 bpm", bpm=140) == (("bpm140to150",), "beat")
+    with pytest.raises(ValueError, match="Say the clip's tempo"):
+        FX.extract("beat at 150 bpm")
+    with pytest.raises(ValueError, match="Tempo changes"):
+        FX.extract("beat at 600 bpm", bpm=100)
+
+
+def test_key_change_on_a_group_skips_the_drums():
+    plan = parse_prompt("instrumental up 2 semitones")
+    assert plan.stem_fx == {"bass": ("pitch+2",), "other": ("pitch+2",)}
+    assert plan.summary() == "keep: drums, bass + other (+2 st)"
+    everything = parse_prompt("up 2 semitones")
+    assert "drums" not in everything.stem_fx and everything.needs_stems
+    # Named directly, the drums are pitched; character effects aren't key changes.
+    assert parse_prompt("drums up 2 semitones").stem_fx == {"drums": ("pitch+2",)}
+    assert parse_prompt("chipmunk beat").stem_fx == {"drums": ("chipmunk",), "bass": ("chipmunk",)}
+
+
+def test_tempo_on_a_group_includes_the_drums():
+    plan = parse_prompt("instrumental at 150 bpm, up 2 semitones", bpm=140)
+    assert plan.stem_fx["drums"] == ("bpm140to150",)
+    assert plan.stem_fx["bass"] == ("bpm140to150", "pitch+2")
+    assert plan.length_factor == pytest.approx(140 / 150)
+
+
+def test_length_factor_is_the_longest_part():
+    assert parse_prompt("slowed vocals and drums").length_factor == pytest.approx(1 / 0.8)
+    assert parse_prompt("chipmunk vocals").length_factor == 1
 
 
 @pytest.mark.parametrize("prompt,keep,stem_fx", [
@@ -92,13 +138,14 @@ def _peak_hz(x):
     return f[np.abs(np.fft.rfft(x[0])).argmax()]
 
 
-@pytest.mark.parametrize("name", sorted(FX.EFFECTS) + ["pitch+3"])
-def test_every_effect_keeps_shape_and_is_deterministic(name):
+@pytest.mark.parametrize("name", sorted(FX.EFFECTS) + ["pitch+3", "speed0.75", "bpm140to150"])
+def test_every_effect_has_the_planned_length_and_is_deterministic(name):
     if FX.missing_dependency([name]):
         pytest.skip("python-stretch not installed")
     x = _sine(440)
     a, b = FX.apply(x, SR, (name,)), FX.apply(x, SR, (name,))
-    assert a.shape == x.shape and a.dtype == np.float32
+    assert a.shape[0] == x.shape[0] and a.dtype == np.float32
+    assert abs(a.shape[1] - x.shape[1] * FX.length_factor((name,))) <= 2
     assert np.isfinite(a).all()
     np.testing.assert_array_equal(a, b)
 
@@ -108,6 +155,12 @@ def test_chipmunk_doubles_the_pitch():
     y = FX.apply(_sine(220), SR, ("chipmunk",))
     assert abs(_peak_hz(y) - 440) < 5
     assert abs(_peak_hz(FX.apply(_sine(440), SR, ("deep",))) - 220) < 5
+
+
+def test_stretch_keeps_pitch_and_tape_moves_it():
+    pytest.importorskip("python_stretch")
+    assert abs(_peak_hz(FX.apply(_sine(440), SR, ("speed0.75",))) - 440) < 5
+    assert abs(_peak_hz(FX.apply(_sine(440), SR, ("slowed",))) - 440 * FX.SLOWED) < 5
 
 
 def test_telephone_keeps_level_and_removes_lows():

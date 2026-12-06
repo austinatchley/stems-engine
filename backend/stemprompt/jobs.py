@@ -42,6 +42,7 @@ class Job:
     prompt: str = ""
     kind: str = "separate"  # separate | prepare
     output_dir: str | None = None
+    bpm: float | None = None  # the DAW's tempo, for "at 150 bpm"
     status: str = "queued"  # queued | running | done | error | cancelled
     stage: str = "Queued"
     progress: float = 0.0
@@ -77,13 +78,14 @@ class JobManager:
 
     # ------------------------------------------------------------------ API
 
-    def submit(self, source_path: str, prompt: str, output_dir: str | None = None) -> Job:
+    def submit(self, source_path: str, prompt: str, output_dir: str | None = None,
+               bpm: float | None = None) -> Job:
         # Validate the prompt up front so the plugin gets an immediate error.
-        plan = self.engine.plan(prompt)
+        plan = self.engine.plan(prompt, bpm)
         if (why := self.engine.problem(plan)) is not None:
             raise PlanError(why)
         job = Job(id=uuid.uuid4().hex[:12], source_path=source_path, prompt=prompt,
-                  output_dir=output_dir, plan_summary=plan.summary())
+                  output_dir=output_dir, bpm=bpm, plan_summary=plan.summary())
         return self._enqueue(job)
 
     def prepare(self, source_path: str) -> Job:
@@ -162,7 +164,8 @@ class JobManager:
                 res = self.engine.run(
                     job.source_path, job.prompt, progress=progress,
                     cancelled=lambda: job.cancel_requested,
-                    output_dir=Path(job.output_dir) if job.output_dir else None)
+                    output_dir=Path(job.output_dir) if job.output_dir else None,
+                    bpm=job.bpm)
                 self._update(job_id, status="done", stage="Done", progress=1.0,
                              result_path=str(res.output_path), finished=time.time())
             except Cancelled:

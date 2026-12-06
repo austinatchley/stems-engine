@@ -19,7 +19,10 @@ Effects: effect words inside a term ("chipmunk vocals", "drums with reverb",
 matched, and attach to what the term names. A term that is only an effect
 attaches to the item before it ("drums and bass, lo-fi" -> bass only), or
 to the next item if it comes first; with nothing named at all it applies to the
-full mix ("chipmunk"). Effects on excluded items are ignored.
+full mix ("chipmunk"). Effects on excluded items are ignored. A key change
+("up 2 semitones") that reaches the drums through a group ("instrumental",
+"beat", or nothing named) skips them: pitched drums sound wrong. Naming the
+drums ("drums up 2 semitones") pitches them.
 
 This is intentionally rule-based so it is fast, offline and predictable. An
 LLM-backed planner can implement the same `parse_prompt` signature later.
@@ -142,6 +145,12 @@ class Plan:
         return list(groups.items())
 
     @property
+    def length_factor(self) -> float:
+        """Result length / clip length (tempo effects change it)."""
+        chains = [c for c, _ in self.fx_groups()] + [q.fx for q in self.add_queries]
+        return max((FX.length_factor(c) for c in chains), default=1.0)
+
+    @property
     def keeps_all(self) -> bool:
         return set(self.keep_stems) == set(self.available_stems)
 
@@ -163,12 +172,14 @@ class Plan:
             return f" ({', '.join(FX.describe(n) for n in chain)})" if chain else ""
 
         bits = []
+        # Stems sharing a chain are joined with "+", so "drums, bass + other
+        # (lo-fi)" can't be read as lo-fi drums.
         groups = self.fx_groups()
         if self.keeps_all and len(groups) == 1:
             bits.append("keep: full mix" + fx(groups[0][0]))
         elif self.keep_stems:
             bits.append("keep: " + ", ".join(
-                ", ".join(stems) + fx(chain) for chain, stems in groups))
+                (" + " if chain else ", ").join(stems) + fx(chain) for chain, stems in groups))
         for t in self.add_queries:
             bits.append(f"add: '{t.value}'" + (f" (from {t.host})" if t.host else "") + fx(t.fx))
         for t in self.remove_queries:
@@ -179,6 +190,7 @@ class Plan:
         d = asdict(self)
         d["summary"] = self.summary()
         d["needs_text_model"] = self.needs_text_model
+        d["length_factor"] = self.length_factor
         return d
 
 
@@ -238,7 +250,9 @@ def tokenize(prompt: str) -> list[tuple[str, str]]:
     return out
 
 
-def parse_prompt(prompt: str, available: tuple[str, ...] = DEMUCS_4) -> Plan:
+def parse_prompt(prompt: str, available: tuple[str, ...] = DEMUCS_4,
+                 bpm: float | None = None) -> Plan:
+    """`bpm` is the clip's tempo if known (the DAW's), for "at 150 bpm"."""
     if not prompt or not prompt.strip():
         raise PlanError("Prompt is empty.")
 
@@ -248,14 +262,19 @@ def parse_prompt(prompt: str, available: tuple[str, ...] = DEMUCS_4) -> Plan:
     exc_q: list[Term] = []
     stem_fx: dict[str, list[str]] = {}
     last: list = []          # what the previous included term named: stems / query indices
+    last_direct = True       # ...and whether it named them directly (not via a group)
     pending: list[str] = []  # effects seen before anything was named
 
     def add(lst, item):
         if item not in lst:
             lst.append(item)
 
-    def attach(names, targets):
+    def attach(names, targets, direct=True):
         for t in targets:
+            if t == "drums" and not direct:
+                names_t = [n for n in names if not FX.is_transpose(n)]
+                stem_fx.setdefault(t, []).extend(names_t)
+                continue
             if isinstance(t, int):
                 q = inc_q[t]
                 inc_q[t] = Term(q.kind, q.value, q.host, FX.normalize(q.fx + tuple(names)))
@@ -267,14 +286,14 @@ def parse_prompt(prompt: str, available: tuple[str, ...] = DEMUCS_4) -> Plan:
         if not term:
             continue
         try:
-            names, term = FX.extract(term)
+            names, term = FX.extract(term, bpm)
         except ValueError as e:
             raise PlanError(str(e)) from None
         term = _clean(term)
         if not term:  # only effect words: they belong to a neighbour
             if mode == "include":
                 if last:
-                    attach(names, last)
+                    attach(names, last, last_direct)
                 else:
                     pending.extend(names)
             continue
@@ -298,6 +317,7 @@ def parse_prompt(prompt: str, available: tuple[str, ...] = DEMUCS_4) -> Plan:
                 if q.value not in [x.value for x in inc_q]:
                     inc_q.append(q)
                 last = [next(i for i, x in enumerate(inc_q) if x.value == q.value)]
+                last_direct = True
                 attach(names, last)
             else:
                 add(exc_q, q)
@@ -310,7 +330,8 @@ def parse_prompt(prompt: str, available: tuple[str, ...] = DEMUCS_4) -> Plan:
             for s in stems_out:
                 add(exc_stems, s)
             last = list(stems_in)
-            attach(names, last)
+            last_direct = term not in GROUP_ALIASES
+            attach(names, last, last_direct)
         else:  # "no instrumental" == keep vocals only is too clever; treat as exclude
             for s in stems_in:
                 add(exc_stems, s)
@@ -321,7 +342,7 @@ def parse_prompt(prompt: str, available: tuple[str, ...] = DEMUCS_4) -> Plan:
     # Effects with nothing named after them ("chipmunk", "no vocals, reverb")
     # go on everything that is kept.
     if pending:
-        attach(pending, [s for s in available if s in inc_stems])
+        attach(pending, [s for s in available if s in inc_stems], direct=False)
 
     keep = [s for s in available if s in inc_stems and s not in exc_stems]
     fx_of = {s: FX.normalize(stem_fx[s]) for s in keep if stem_fx.get(s)}

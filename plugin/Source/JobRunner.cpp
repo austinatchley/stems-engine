@@ -20,7 +20,7 @@ AppSettings JobRunner::getSettings() const
     return settings;
 }
 
-bool JobRunner::start (const juce::File& source, const juce::String& prompt)
+bool JobRunner::start (const juce::File& source, const juce::String& prompt, double bpm)
 {
     if (isThreadRunning())
     {
@@ -33,6 +33,7 @@ bool JobRunner::start (const juce::File& source, const juce::String& prompt)
         const juce::ScopedLock sl (lock);
         pendingSource = source;
         pendingPrompt = prompt;
+        pendingBpm = bpm;
     }
 
     JobStatus s;
@@ -91,10 +92,12 @@ void JobRunner::run()
 {
     juce::File source;
     juce::String prompt;
+    double bpm = 0.0;
     {
         const juce::ScopedLock sl (lock);
         source = pendingSource;
         prompt = pendingPrompt;
+        bpm = pendingBpm;
     }
 
     auto cfg = getSettings();
@@ -135,6 +138,8 @@ void JobRunner::run()
     auto body = std::make_unique<juce::DynamicObject>();
     body->setProperty ("source_path", source.getFullPathName());
     body->setProperty ("prompt", prompt);
+    if (bpm > 0.0)
+        body->setProperty ("bpm", bpm);
     auto submitted = client.post ("/jobs", juce::var (body.release()));
     if (! submitted.ok())
         return fail (submitted.error);

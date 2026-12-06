@@ -26,6 +26,7 @@ from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel
 
 from . import __version__
+from . import audio as A
 from .engine import Engine
 from .jobs import JobManager
 from .lifetime import Lifetime
@@ -37,6 +38,8 @@ DEFAULT_PORT = 47800
 
 class PlanRequest(BaseModel):
     prompt: str
+    bpm: float | None = None          # the DAW's tempo, for "at 150 bpm"
+    source_path: str | None = None    # lets the reply say how long the result is
 
 
 class PrepareRequest(BaseModel):
@@ -47,6 +50,7 @@ class JobRequest(BaseModel):
     source_path: str
     prompt: str
     output_dir: str | None = None
+    bpm: float | None = None
 
 
 def default_dirs() -> tuple[Path, Path]:
@@ -84,6 +88,29 @@ class Runtime:
 
     def fail(self, message: str) -> None:
         self.status, self.stage, self.error = "error", "Failed to start", message
+
+
+def _mmss(seconds: float) -> str:
+    """'2:24', or '7.5 s' under a minute (loops are often a few seconds)."""
+    if seconds < 60:
+        return f"{seconds:.1f} s"
+    m, s = divmod(round(seconds), 60)
+    return f"{m}:{s:02d}"
+
+
+def length_note(factor: float, source_path: str | None) -> str | None:
+    """'result 2:24, 0:12 shorter' when a tempo effect changes the length,
+    read from the clip's header (no decode). None when nothing changes."""
+    if abs(factor - 1) < 1e-6:
+        return None
+    try:
+        dur = A.duration(source_path) if source_path else None
+    except Exception:
+        dur = None
+    if dur is None:
+        return f"result {factor:.2f}x as long"
+    new = dur * factor
+    return f"result {_mmss(new)}, {_mmss(abs(new - dur))} {'longer' if new > dur else 'shorter'}"
 
 
 def create_app(engine: Engine | None = None, info: dict | None = None,
@@ -129,11 +156,14 @@ def create_app(engine: Engine | None = None, info: dict | None = None,
     def plan(req: PlanRequest):
         eng, _ = need_ready()
         try:
-            plan = eng.plan(req.prompt)
+            plan = eng.plan(req.prompt, req.bpm or None)
         except PlanError as e:
             raise HTTPException(400, str(e))
         why = eng.problem(plan)
-        return {**plan.to_dict(), "runnable": why is None, "problem": why}
+        d = {**plan.to_dict(), "runnable": why is None, "problem": why}
+        if (note := length_note(plan.length_factor, req.source_path)):
+            d["summary"] += f"; {note}"
+        return d
 
     @app.post("/jobs", status_code=202)
     def submit(req: JobRequest):
@@ -141,7 +171,7 @@ def create_app(engine: Engine | None = None, info: dict | None = None,
         if not Path(req.source_path).is_file():
             raise HTTPException(400, f"Source file not found: {req.source_path}")
         try:
-            job = jobs.submit(req.source_path, req.prompt, req.output_dir)
+            job = jobs.submit(req.source_path, req.prompt, req.output_dir, req.bpm or None)
         except PlanError as e:
             raise HTTPException(400, str(e))
         return job.to_dict()

@@ -5,7 +5,8 @@ Order of events in `run` (cheap checks first, audio decoded only when needed):
       -> Demucs stems (cache, else decode + separate + make consistent + cache)
       -> group kept stems by effect chain -> hosted removals -> effects
       -> text queries (cached per file+host+query; additions get their effects)
-      -> write float32 WAV, same length/rate/channels as the source
+      -> write float32 WAV, same rate/channels as the source; same length
+         unless a tempo effect changes it (Plan.length_factor)
 """
 
 from __future__ import annotations
@@ -160,8 +161,8 @@ class Engine:
             return "none"
         return f"{getattr(self.stem_sep, 'cache_id', self.stem_sep.name)}_v{STEM_CACHE_VERSION}"
 
-    def plan(self, prompt: str) -> Plan:
-        return parse_prompt(prompt, self.available_stems)
+    def plan(self, prompt: str, bpm: float | None = None) -> Plan:
+        return parse_prompt(prompt, self.available_stems, bpm)
 
     def problem(self, plan: Plan) -> str | None:
         """Why this server can't run `plan`, written for musicians; None if it can.
@@ -175,7 +176,7 @@ class Engine:
         if self.stem_sep is None and plan.needs_stems:
             return "Demucs is not loaded on the server."
         if plan.effects and (dep := FX.missing_dependency(plan.effects)):
-            return (f"Pitch effects need the {dep} package on the server: "
+            return (f"Pitch and tempo effects need the {dep} package on the server: "
                     f"pip install {dep}")
         if plan.stem_fx and any(q.host is None for q in plan.remove_queries):
             terms = ", ".join(f"'{q.value}'" for q in plan.remove_queries if q.host is None)
@@ -226,7 +227,7 @@ class Engine:
     def run(self, source: str | Path, prompt: str,
             progress: StageProgress | None = None,
             cancelled: Callable[[], bool] = lambda: False,
-            output_dir: Path | None = None) -> EngineResult:
+            output_dir: Path | None = None, bpm: float | None = None) -> EngineResult:
         report = _cancellable(progress, cancelled)
 
         def check():
@@ -239,7 +240,7 @@ class Engine:
             raise FileNotFoundError(f"Source file not found: {source}")
         if source.suffix.lower() not in A.SUPPORTED_EXTS:
             raise ValueError(f"Unsupported file type: {source.suffix}")
-        plan = self.plan(prompt)
+        plan = self.plan(prompt, bpm)
         if (why := self.problem(plan)) is not None:
             raise SeparatorUnavailable(why)
 
@@ -270,14 +271,20 @@ class Engine:
             some = next(iter(stems.values()), None)
             ch, n = some.shape if some is not None else mix_audio()[0].shape
 
-        def query_est(q, cache_host, src_fn, label, lo, hi):
+        def query_est(q, cache_host, src_fn, label, lo, hi, length=n):
             est = self.cache.get_query(self.stem_key, digest, cache_host, q.value)
             if est is None:
                 est = self.query_sep.separate(src_fn(), sr, q.value,
                                               lambda p: report(label, lo + (hi - lo) * p))
-                est = A.fit_length(A.match_channels(est, ch), n)
+                est = A.fit_length(A.match_channels(est, ch), length)
                 self.cache.put_query(self.stem_key, digest, cache_host, q.value, est)
-            return est
+            return A.fit_length(est, length)
+
+        def mix_in(a: np.ndarray, b: np.ndarray, sign: int = 1) -> np.ndarray:
+            """a + sign*b; tempo effects make parts differ in length, so the
+            shorter one is padded with silence (all parts start at 0)."""
+            m = max(a.shape[-1], b.shape[-1])
+            return A.fit_length(a, m) + sign * A.fit_length(b, m)
 
         queries = [(q, +1) for q in plan.add_queries] + [(q, -1) for q in plan.remove_queries]
         span = 0.3 / max(len(queries), 1)
@@ -296,14 +303,16 @@ class Engine:
                 qi += 1
             queries = [(q, s) for q, s in queries if not (s < 0 and q.host)]
 
-        # 5. Effects, once per chain.
-        base = np.zeros((ch, n), np.float32)
+        # 5. Effects, once per chain. Tempo effects change a part's length.
+        #    Starts empty, not clip-length, so a sped-up result has no silent tail.
+        base = np.zeros((ch, 0), np.float32)
         for chain, _members, a in parts:
             check()
             if chain:
                 a = FX.apply(a, sr, chain, lambda label, p: report(label, 0.6 + span * qi))
-                a = A.fit_length(A.match_channels(a, ch), n)
-            base = base + a
+                want = round(n * FX.length_factor(chain))
+                a = A.fit_length(A.match_channels(a, ch), want)
+            base = mix_in(base, a)
 
         # 6. Free-text queries: additions, then removals from what is audible.
         for q, sign in queries:
@@ -316,21 +325,25 @@ class Engine:
             cache_host = q.host or ("mix" if sign > 0 else f"base:{plan.summary()}")
             # A host-less removal searches what is currently audible.
             cur = base
+            removing_from_result = sign < 0 and not q.host
             est = query_est(q, cache_host,
                             lambda: stems[q.host] if q.host else (
                                 mix_audio()[0] if sign > 0 else cur),
-                            label, lo, hi)
+                            label, lo, hi,
+                            length=cur.shape[-1] if removing_from_result else n)
             if sign > 0 and q.fx:
                 est = A.fit_length(A.match_channels(
-                    FX.apply(est, sr, q.fx, lambda label, p: report(label, hi)), ch), n)
-            base = base + sign * est
+                    FX.apply(est, sr, q.fx, lambda label, p: report(label, hi)), ch),
+                    round(n * FX.length_factor(q.fx)))
+            base = mix_in(base, est, sign)
         check()
 
         # 7. Write.
         report("Writing", 0.97)
         out_dir = Path(output_dir) if output_dir else self.output_dir
-        tag = hashlib.sha1(f"{digest}|{prompt}".encode()).hexdigest()[:6]
+        # The summary covers what the prompt can't (the DAW's tempo for "at 150 bpm").
+        tag = hashlib.sha1(f"{digest}|{prompt}|{plan.summary()}".encode()).hexdigest()[:6]
         out = out_dir / f"{_slug(source.stem, 32)}__{_slug(prompt)}__{tag}.wav"
         A.save(out, base.astype(np.float32), sr)
         report("Done", 1.0)
-        return EngineResult(out, plan, sr, ch, n)
+        return EngineResult(out, plan, sr, ch, base.shape[-1])

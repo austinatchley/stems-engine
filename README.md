@@ -48,5 +48,10 @@ Example prompts: `vocals`, `drums and bass`, `instrumental`, `no vocals and bass
 
 Add effects in the same prompt: `chipmunk vocals`, `deep vocals`, `vocals up 3 semitones`,
 `telephone vocals and drums`, `drums with reverb`, `lo-fi instrumental`,
-`drums and distorted bass`. Effects keep the clip's length, so the result still lines up.
+`drums and distorted bass`. These keep the clip's length, so the result still lines up.
+
+Change the key or tempo: `instrumental up 2 semitones` (the drums stay unpitched),
+`vocals down a fourth`, `slowed vocals with reverb`, `drums at half time`,
+`everything at 150 bpm` (from your project's tempo) or `from 140 to 150 bpm`.
+Tempo changes make the result longer or shorter; the plugin says by how much.
 The full list is in `docs/DESIGN.md` §4.2b.

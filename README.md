@@ -45,3 +45,8 @@ insert.
 Example prompts: `vocals`, `drums and bass`, `instrumental`, `no vocals and bass`,
 `everything without drums plus vocals`, `drums minus the hi-hats` (needs a text model),
 `vocals and the pluck synth` (needs a text model).
+
+Add effects in the same prompt: `chipmunk vocals`, `deep vocals`, `vocals up 3 semitones`,
+`telephone vocals and drums`, `drums with reverb`, `lo-fi instrumental`,
+`drums and distorted bass`. Effects keep the clip's length, so the result still lines up.
+The full list is in `docs/DESIGN.md` §4.2b.

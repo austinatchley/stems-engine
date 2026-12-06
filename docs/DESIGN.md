@@ -71,7 +71,7 @@ plugin shows `detail` as-is, so messages are written for musicians.
 |---|---|---|---|
 | GET | `/health` | – | `{status: loading\|ok\|error, stage, error, version, pid, device, backend, gpu, vram_gb, profile, gpu_hint}`; when ok also `stems[], stem_model, text_model, output_dir, queued` |
 | POST | `/prepare` | `{source_path}` | 202 + Job (`kind: "prepare"`). Pre-separates stems; duplicates merged |
-| POST | `/plan` | `{prompt}` | Plan dict incl. `summary`, `runnable`, `problem` (dry run, no audio) |
+| POST | `/plan` | `{prompt}` | Plan dict incl. `summary`, `runnable`, `problem`, `stem_fx` (dry run, no audio) |
 | POST | `/jobs` | `{source_path, prompt, output_dir?}` | 202 + Job |
 | GET | `/jobs/{id}` | – | Job |
 | DELETE | `/jobs/{id}` | – | Job (cancel requested) |
@@ -110,10 +110,18 @@ instead of failing after the queue and the audio decode.
 Rule-based so it is instant, offline and predictable. Output:
 
 ```python
-Plan(keep_stems=[...],                 # subset of the Demucs stems
-     add_queries=[Term(value, host)],  # text queries to add
-     remove_queries=[Term(value, host)])
+Plan(keep_stems=[...],                     # subset of the Demucs stems
+     add_queries=[Term(value, host, fx)],  # text queries to add
+     remove_queries=[Term(value, host)],
+     stem_fx={stem: (effect, ...)})        # effects on kept stems (§4.2b)
 ```
+
+- **Effects first.** Each term loses its effect words before it is
+  resolved (`fx.extract`, §4.2b): "chipmunk vocals" is the vocals stem with
+  `chipmunk`. A term that is *only* effect words ("drums with reverb" splits
+  into "drums" and "reverb") attaches to the item before it, or to the next
+  item if nothing came before; if nothing is named at all ("chipmunk") it goes
+  on everything kept. Effects on excluded items are ignored.
 
 - **Tokenizing.** The prompt is split on marker words. Exclude markers
   (`except, without, minus, no, but not, remove, mute, …`) switch to
@@ -199,6 +207,48 @@ truncated file that breaks every later job on that clip.
 Progress: reading the clip 2 %, stems 5–60 % (decode, then Demucs per
 chunk), queries 60–95 %, writing 97 %, done 100 %. Every progress report is
 also a cancellation point (§4.4b).
+
+### 4.2b Effects (`fx.py`)
+
+Creative effects named in the prompt, applied after separation. The engine
+groups the kept stems by effect chain, sums each group, runs the chain once per
+group and adds the groups up. Every kept stem with one chain (including
+"chipmunk" on its own) runs on the original mix and skips Demucs. Hosted
+removals ("chipmunk drums without the kick") happen *before* the effects, so
+they cancel the sound the stem really contains; a host-less removal combined
+with effects is refused by `problem()`. Added queries get their own chain.
+
+Every effect keeps the clip's length and sample alignment: nothing changes
+time ("slowed" is out), and reverb tails stop at the clip's end. Effects
+are cheap next to Demucs (about 3.5 s for pitch on a full song, about 1 s for
+the rest), so their output isn't cached.
+
+| Effect | Words (examples) | What it does |
+|---|---|---|
+| `chipmunk` | chipmunk, helium, up an octave, pitched up | +12 semitones, formants move with the pitch |
+| `deep` | deep, demon, down an octave, pitched down | −12 semitones, formants move with the pitch |
+| `pitch±N` | up 3 semitones, down two half steps, -5 st | ±N semitones (at most 24) |
+| `telephone` | telephone, phone | 300–3400 Hz band-pass, light drive |
+| `radio` | radio, megaphone, walkie talkie | 500–4500 Hz band-pass, more drive |
+| `muffled` | muffled, underwater, behind a wall | 700 Hz low-pass |
+| `lofi` | lo-fi, tape | 4 kHz low-pass, light drive, 10-bit, half rate |
+| `bitcrush` | bitcrushed, 8-bit | 6-bit, quarter rate |
+| `distorted` | distorted, overdriven, saturated, fuzz | tanh drive |
+| `reverb` | reverb, wet, hall, spacey | synthetic 2.2 s room, 35 % wet |
+
+A chain always runs in a fixed order (pitch, then tone, then reverb), so the
+word order doesn't matter. Tone effects bring the level back near the input's,
+so "telephone vocals" isn't just quieter vocals.
+
+Pitch uses Signalsmith Stretch through `python-stretch` (MIT, wheels for
+Windows, macOS and Linux). Its output has the input's length with the latency
+compensated (checked against a transient). A plain transpose moves the
+formants with the pitch, which is the chipmunk/demon sound. A
+formant-preserving shift ("same voice, higher") needs formant control the
+binding doesn't expose yet; `pyworld` (MIT) is the candidate for vocals. The
+filters are zero-phase (`sosfiltfilt`), and the reverb uses fixed seeds, so
+the same prompt always gives the same file. No GPL code is involved
+(Rubber Band and pedalboard were ruled out for that reason).
 
 ### 4.3 Separators
 

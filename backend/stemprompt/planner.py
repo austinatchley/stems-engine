@@ -14,6 +14,13 @@ Items after an exclude marker stay excluded until an explicit include-switch
 ("plus", "with", "but keep", ...) appears, so "no vocals and bass" excludes
 both. A bare "and"/"," keeps the current mode.
 
+Effects: effect words inside a term ("chipmunk vocals", "drums with reverb",
+"vocals up 3 semitones", see fx.py) are taken out before the term is
+matched, and attach to what the term names. A term that is only an effect
+attaches to the item before it ("drums and bass, lo-fi" -> bass only), or
+to the next item if it comes first; with nothing named at all it applies to the
+full mix ("chipmunk"). Effects on excluded items are ignored.
+
 This is intentionally rule-based so it is fast, offline and predictable. An
 LLM-backed planner can implement the same `parse_prompt` signature later.
 """
@@ -23,6 +30,8 @@ from __future__ import annotations
 import re
 from dataclasses import asdict, dataclass, field
 from typing import Literal
+
+from . import fx as FX
 
 DEMUCS_4 = ("drums", "bass", "other", "vocals")
 DEMUCS_6 = ("drums", "bass", "other", "vocals", "guitar", "piano")
@@ -100,6 +109,8 @@ class Term:
     value: str
     # For queries: the Demucs stem to search inside (None = whole mix).
     host: str | None = None
+    # Effect chain applied to this sound (added queries only), see fx.py.
+    fx: tuple[str, ...] = ()
 
 
 @dataclass
@@ -109,25 +120,57 @@ class Plan:
     add_queries: list[Term] = field(default_factory=list)
     remove_queries: list[Term] = field(default_factory=list)
     available_stems: tuple[str, ...] = DEMUCS_4
+    # Kept stem -> effect chain (fx.py names, in processing order). Stems
+    # without effects are absent.
+    stem_fx: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
     @property
     def needs_text_model(self) -> bool:
         return bool(self.add_queries or self.remove_queries)
 
     @property
+    def effects(self) -> tuple[str, ...]:
+        """Every effect the plan uses."""
+        chains = list(self.stem_fx.values()) + [q.fx for q in self.add_queries]
+        return FX.normalize(n for c in chains for n in c)
+
+    def fx_groups(self) -> list[tuple[tuple[str, ...], list[str]]]:
+        """Kept stems grouped by effect chain, in stem order: [(chain, stems)]."""
+        groups: dict[tuple[str, ...], list[str]] = {}
+        for s in self.keep_stems:
+            groups.setdefault(self.stem_fx.get(s, ()), []).append(s)
+        return list(groups.items())
+
+    @property
+    def keeps_all(self) -> bool:
+        return set(self.keep_stems) == set(self.available_stems)
+
+    @property
+    def needs_stems(self) -> bool:
+        """Does running this plan need the stem separator? Not when every stem
+        is kept with one chain (the mix itself is used) and no query is
+        searched inside a stem."""
+        return (not self.keeps_all or len(self.fx_groups()) > 1
+                or any(q.host for q in self.add_queries + self.remove_queries))
+
+    @property
     def is_passthrough(self) -> bool:
-        return (set(self.keep_stems) == set(self.available_stems)
-                and not self.needs_text_model)
+        return self.keeps_all and not self.needs_text_model and not self.stem_fx
 
     def summary(self) -> str:
         """Short human-readable interpretation, shown in the plugin."""
+        def fx(chain):
+            return f" ({', '.join(FX.describe(n) for n in chain)})" if chain else ""
+
         bits = []
-        if set(self.keep_stems) == set(self.available_stems):
-            bits.append("keep: full mix")
+        groups = self.fx_groups()
+        if self.keeps_all and len(groups) == 1:
+            bits.append("keep: full mix" + fx(groups[0][0]))
         elif self.keep_stems:
-            bits.append("keep: " + ", ".join(self.keep_stems))
+            bits.append("keep: " + ", ".join(
+                ", ".join(stems) + fx(chain) for chain, stems in groups))
         for t in self.add_queries:
-            bits.append(f"add: '{t.value}'" + (f" (from {t.host})" if t.host else ""))
+            bits.append(f"add: '{t.value}'" + (f" (from {t.host})" if t.host else "") + fx(t.fx))
         for t in self.remove_queries:
             bits.append(f"remove: '{t.value}'" + (f" (from {t.host})" if t.host else ""))
         return "; ".join(bits) if bits else "nothing selected"
@@ -203,15 +246,41 @@ def parse_prompt(prompt: str, available: tuple[str, ...] = DEMUCS_4) -> Plan:
     exc_stems: list[str] = []
     inc_q: list[Term] = []
     exc_q: list[Term] = []
+    stem_fx: dict[str, list[str]] = {}
+    last: list = []          # what the previous included term named: stems / query indices
+    pending: list[str] = []  # effects seen before anything was named
 
     def add(lst, item):
         if item not in lst:
             lst.append(item)
 
+    def attach(names, targets):
+        for t in targets:
+            if isinstance(t, int):
+                q = inc_q[t]
+                inc_q[t] = Term(q.kind, q.value, q.host, FX.normalize(q.fx + tuple(names)))
+            else:
+                stem_fx.setdefault(t, []).extend(names)
+
     for mode, raw in tokenize(prompt):
         term = _clean(raw)
         if not term:
             continue
+        try:
+            names, term = FX.extract(term)
+        except ValueError as e:
+            raise PlanError(str(e)) from None
+        term = _clean(term)
+        if not term:  # only effect words: they belong to a neighbour
+            if mode == "include":
+                if last:
+                    attach(names, last)
+                else:
+                    pending.extend(names)
+            continue
+        if mode == "include":
+            names = pending + list(names)
+            pending = []
         stems_in: tuple[str, ...] = ()
         stems_out: tuple[str, ...] = ()
         if term in GROUP_ALIASES:
@@ -225,7 +294,13 @@ def parse_prompt(prompt: str, available: tuple[str, ...] = DEMUCS_4) -> Plan:
             if host is None and any(w in term for w in ("guitar", "piano", "keys")):
                 host = "other"
             q = Term("query", term, host)
-            add(inc_q if mode == "include" else exc_q, q)
+            if mode == "include":
+                if q.value not in [x.value for x in inc_q]:
+                    inc_q.append(q)
+                last = [next(i for i, x in enumerate(inc_q) if x.value == q.value)]
+                attach(names, last)
+            else:
+                add(exc_q, q)
             continue
 
         stems_in = tuple(s for s in stems_in if s in available)
@@ -234,6 +309,8 @@ def parse_prompt(prompt: str, available: tuple[str, ...] = DEMUCS_4) -> Plan:
                 add(inc_stems, s)
             for s in stems_out:
                 add(exc_stems, s)
+            last = list(stems_in)
+            attach(names, last)
         else:  # "no instrumental" == keep vocals only is too clever; treat as exclude
             for s in stems_in:
                 add(exc_stems, s)
@@ -241,8 +318,13 @@ def parse_prompt(prompt: str, available: tuple[str, ...] = DEMUCS_4) -> Plan:
     # Only exclusions ("no vocals", "drop the kick") -> start from the full mix.
     if not inc_stems and not inc_q:
         inc_stems = list(available)
+    # Effects with nothing named after them ("chipmunk", "no vocals, reverb")
+    # go on everything that is kept.
+    if pending:
+        attach(pending, [s for s in available if s in inc_stems])
 
     keep = [s for s in available if s in inc_stems and s not in exc_stems]
+    fx_of = {s: FX.normalize(stem_fx[s]) for s in keep if stem_fx.get(s)}
 
     # Adding a query whose host is already kept is a no-op.
     add_q = [q for q in inc_q if q.host is None or q.host not in keep]
@@ -250,7 +332,7 @@ def parse_prompt(prompt: str, available: tuple[str, ...] = DEMUCS_4) -> Plan:
     rem_q = [q for q in exc_q if (q.host is None and (keep or add_q)) or q.host in keep]
 
     plan = Plan(prompt=prompt.strip(), keep_stems=keep, add_queries=add_q,
-                remove_queries=rem_q, available_stems=tuple(available))
+                remove_queries=rem_q, available_stems=tuple(available), stem_fx=fx_of)
     if not plan.keep_stems and not plan.add_queries:
         raise PlanError(f"Prompt '{prompt}' selects nothing.")
     return plan

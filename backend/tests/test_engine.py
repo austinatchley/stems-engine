@@ -210,14 +210,42 @@ def test_unrunnable_prompt_fails_before_any_audio_work(tmp_path, mix_file, monke
     eng = Engine(FakeStemSep(), None, tmp_path / "c", tmp_path / "o")
     monkeypatch.setattr(A, "load", lambda p: pytest.fail("decoded audio"))
     with pytest.raises(SeparatorUnavailable, match="Free-text queries"):
-        eng.run(mix_file, "chipmunk vocals")
+        eng.run(mix_file, "the cowbell")
     assert eng.stem_sep.calls == 0
 
 
 def test_http_rejects_unrunnable_prompt_up_front(tmp_path, mix_file):
     c = TestClient(create_app(Engine(FakeStemSep(), None, tmp_path / "c", tmp_path / "o")))
-    p = c.post("/plan", json={"prompt": "chipmunk vocals"}).json()
+    p = c.post("/plan", json={"prompt": "the cowbell"}).json()
     assert p["runnable"] is False and "Free-text queries" in p["problem"]
     assert c.post("/plan", json={"prompt": "drums"}).json()["runnable"] is True
-    r = c.post("/jobs", json={"source_path": str(mix_file), "prompt": "chipmunk vocals"})
+    r = c.post("/jobs", json={"source_path": str(mix_file), "prompt": "the cowbell"})
     assert r.status_code == 400 and "stem names" in r.json()["detail"]
+
+
+def test_effects_apply_to_their_stem_only(engine, mix_file, tone):
+    from stemprompt import fx as FX
+    _, out, _ = run(engine, mix_file, "drums and telephone vocals")
+    want = tone(100) + FX.apply(tone(880), SR, ("telephone",))
+    np.testing.assert_allclose(out, want, atol=1e-4)
+
+
+def test_effects_on_everything_skip_separation(engine, mix_file):
+    pytest.importorskip("python_stretch")
+    res, out, _ = run(engine, mix_file, "chipmunk")
+    assert engine.stem_sep.calls == 0
+    assert out.shape == (2, SR)
+    assert "chipmunk" in res.plan.summary()
+
+
+def test_removal_inside_a_stem_happens_before_effects(engine, mix_file, tone):
+    from stemprompt import fx as FX
+    _, out, _ = run(engine, mix_file, "distorted drums without the kick")
+    np.testing.assert_allclose(out, FX.apply(0.5 * tone(100), SR, ("distorted",)), atol=1e-4)
+
+
+def test_plan_reports_missing_pitch_library(engine, monkeypatch):
+    from stemprompt import fx as FX
+    monkeypatch.setattr(FX, "missing_dependency", lambda names: "python-stretch")
+    plan = engine.plan("chipmunk vocals")
+    assert "python-stretch" in engine.problem(plan)

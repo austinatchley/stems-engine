@@ -27,6 +27,7 @@ StemPromptEditor::StemPromptEditor (StemPromptProcessor& p)
         processor.setSourceFile (f);
         processor.prepareSource (f);  // server starts separating while you type
         statusLabel.setText ({}, juce::dontSendNotification);
+        schedulePlanPreview();  // the result length in the interpretation depends on the clip
     };
     sourceView.setFile (processor.getSourceFile());
     addAndMakeVisible (sourceView);
@@ -304,10 +305,16 @@ void StemPromptEditor::requestPlanPreview (int generation)
 
     juce::Component::SafePointer<StemPromptEditor> safe (this);
     const auto url = processor.getSettings().serverUrl();
-    processor.runInBackground ([safe, url, prompt, generation]
+    const auto bpm = processor.getHostBpm();
+    const auto source = processor.getSourceFile();
+    processor.runInBackground ([safe, url, prompt, generation, bpm, source]
     {
         auto body = std::make_unique<juce::DynamicObject>();
         body->setProperty ("prompt", prompt);
+        if (bpm > 0.0)
+            body->setProperty ("bpm", bpm);  // for "at 150 bpm"
+        if (source.existsAsFile())
+            body->setProperty ("source_path", source.getFullPathName());  // result length
         auto r = BackendClient (url).post ("/plan", juce::var (body.release()), 1500);
         juce::MessageManager::callAsync ([safe, r, generation]
         {
@@ -372,7 +379,7 @@ void StemPromptEditor::startOrCancel()
         return;
     }
     processor.stopPreview();
-    runner.start (source, prompt);
+    runner.start (source, prompt, processor.getHostBpm());
 }
 
 void StemPromptEditor::changeListenerCallback (juce::ChangeBroadcaster*)

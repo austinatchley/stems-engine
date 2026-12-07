@@ -3,8 +3,10 @@
 Order of events in `run` (cheap checks first, audio decoded only when needed):
     validate file -> plan the prompt -> can this server run it? -> hash the file
       -> Demucs stems (cache, else decode + separate + make consistent + cache)
-      -> combine kept stems -> text queries (cached per file+host+query)
-      -> write float32 WAV, same length/rate/channels as the source
+      -> group kept stems by effect chain -> hosted removals -> effects
+      -> text queries (cached per file+host+query; additions get their effects)
+      -> write float32 WAV, same rate/channels as the source; same length
+         unless a tempo effect changes it (Plan.length_factor)
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ from typing import Callable
 import numpy as np
 
 from . import audio as A
+from . import fx as FX
 from .planner import DEMUCS_4, Plan, parse_prompt
 from .separators import QuerySeparator, SeparatorUnavailable, StemSeparator
 
@@ -158,8 +161,8 @@ class Engine:
             return "none"
         return f"{getattr(self.stem_sep, 'cache_id', self.stem_sep.name)}_v{STEM_CACHE_VERSION}"
 
-    def plan(self, prompt: str) -> Plan:
-        return parse_prompt(prompt, self.available_stems)
+    def plan(self, prompt: str, bpm: float | None = None) -> Plan:
+        return parse_prompt(prompt, self.available_stems, bpm)
 
     def problem(self, plan: Plan) -> str | None:
         """Why this server can't run `plan`, written for musicians; None if it can.
@@ -170,8 +173,15 @@ class Engine:
             return (f"Free-text queries aren't set up, so {terms} can't run. Use stem names "
                     f"({', '.join(self.available_stems)}), or start the server with "
                     "--text-backend audiosep.")
-        if self.stem_sep is None and not plan.is_passthrough:
+        if self.stem_sep is None and plan.needs_stems:
             return "Demucs is not loaded on the server."
+        if plan.effects and (dep := FX.missing_dependency(plan.effects)):
+            return (f"Pitch and tempo effects need the {dep} package on the server: "
+                    f"pip install {dep}")
+        if plan.stem_fx and any(q.host is None for q in plan.remove_queries):
+            terms = ", ".join(f"'{q.value}'" for q in plan.remove_queries if q.host is None)
+            return (f"Can't remove {terms} from audio with effects on it. Name the stem "
+                    "it's in, or remove it without the effect.")
         return None
 
     def _stems(self, mix_audio: _LazyAudio, digest: str,
@@ -217,7 +227,7 @@ class Engine:
     def run(self, source: str | Path, prompt: str,
             progress: StageProgress | None = None,
             cancelled: Callable[[], bool] = lambda: False,
-            output_dir: Path | None = None) -> EngineResult:
+            output_dir: Path | None = None, bpm: float | None = None) -> EngineResult:
         report = _cancellable(progress, cancelled)
 
         def check():
@@ -230,7 +240,7 @@ class Engine:
             raise FileNotFoundError(f"Source file not found: {source}")
         if source.suffix.lower() not in A.SUPPORTED_EXTS:
             raise ValueError(f"Unsupported file type: {source.suffix}")
-        plan = self.plan(prompt)
+        plan = self.plan(prompt, bpm)
         if (why := self.problem(plan)) is not None:
             raise SeparatorUnavailable(why)
 
@@ -241,51 +251,99 @@ class Engine:
 
         # 2. Stems: from the cache, else decode + separate (+ consistent, cached).
         stems: dict[str, np.ndarray] = {}
-        need_stems = (not plan.is_passthrough and
-                      (set(plan.keep_stems) != set(self.available_stems)
-                       or any(q.host for q in plan.add_queries + plan.remove_queries)))
-        if need_stems:
+        if not plan.is_passthrough and plan.needs_stems:
             stems = self._stems(mix_audio, digest,
                                 lambda label, p: report(label, 0.05 + 0.55 * p))
         check()
 
-        # 3. Combine the kept stems. Consistent stems sum to the mix, so
-        #    "sum of kept" equals "mix - dropped"; all kept is the untouched mix.
-        keep = plan.keep_stems
-        drop = [s for s in self.available_stems if s not in keep]
-        if not drop:
-            base = mix_audio()[0].copy()
-        elif not keep:
-            base = np.zeros_like(next(iter(stems.values())))
+        # 3. Combine the kept stems, one sum per effect chain. Consistent stems
+        #    sum to the mix, so "sum of kept" equals "mix - dropped"; all kept
+        #    with one chain is the untouched mix.
+        groups = plan.fx_groups()
+        if plan.keeps_all and len(groups) == 1:
+            parts = [(groups[0][0], groups[0][1], mix_audio()[0].copy())]
         else:
-            base = sum(stems[s] for s in keep).astype(np.float32)
-        ch, n = base.shape
+            parts = [(chain, members, sum(stems[s] for s in members).astype(np.float32))
+                     for chain, members in groups]
+        if parts:
+            ch, n = parts[0][2].shape
+        else:
+            some = next(iter(stems.values()), None)
+            ch, n = some.shape if some is not None else mix_audio()[0].shape
 
-        # 4. Free-text queries: additions, then removals from what is audible.
+        def query_est(q, cache_host, src_fn, label, lo, hi, length=n):
+            est = self.cache.get_query(self.stem_key, digest, cache_host, q.value)
+            if est is None:
+                est = self.query_sep.separate(src_fn(), sr, q.value,
+                                              lambda p: report(label, lo + (hi - lo) * p))
+                est = A.fit_length(A.match_channels(est, ch), length)
+                self.cache.put_query(self.stem_key, digest, cache_host, q.value, est)
+            return A.fit_length(est, length)
+
+        def mix_in(a: np.ndarray, b: np.ndarray, sign: int = 1) -> np.ndarray:
+            """a + sign*b; tempo effects make parts differ in length, so the
+            shorter one is padded with silence (all parts start at 0)."""
+            m = max(a.shape[-1], b.shape[-1])
+            return A.fit_length(a, m) + sign * A.fit_length(b, m)
+
         queries = [(q, +1) for q in plan.add_queries] + [(q, -1) for q in plan.remove_queries]
-        for i, (q, sign) in enumerate(queries):
+        span = 0.3 / max(len(queries), 1)
+        qi = 0
+
+        # 4. Removals inside a stem happen before effects, so "chipmunk drums
+        #    without the kick" removes the kick the stem actually contains.
+        if plan.stem_fx:
+            for q in [q for q in plan.remove_queries if q.host]:
+                check()
+                lo = 0.6 + span * qi
+                label = f"Removing '{q.value}'"
+                report(label, lo)
+                est = query_est(q, q.host, lambda: stems[q.host], label, lo, lo + span)
+                parts = [(c, m, a - est if q.host in m else a) for c, m, a in parts]
+                qi += 1
+            queries = [(q, s) for q, s in queries if not (s < 0 and q.host)]
+
+        # 5. Effects, once per chain. Tempo effects change a part's length.
+        #    Starts empty, not clip-length, so a sped-up result has no silent tail.
+        base = np.zeros((ch, 0), np.float32)
+        for chain, _members, a in parts:
             check()
-            lo = 0.6 + 0.35 * i / len(queries)
-            hi = 0.6 + 0.35 * (i + 1) / len(queries)
+            if chain:
+                a = FX.apply(a, sr, chain, lambda label, p: report(label, 0.6 + span * qi))
+                want = round(n * FX.length_factor(chain))
+                a = A.fit_length(A.match_channels(a, ch), want)
+            base = mix_in(base, a)
+
+        # 6. Free-text queries: additions, then removals from what is audible.
+        for q, sign in queries:
+            check()
+            lo = 0.6 + span * qi
+            hi = lo + span
+            qi += 1
             label = f"{'Adding' if sign > 0 else 'Removing'} '{q.value}'"
             report(label, lo)
             cache_host = q.host or ("mix" if sign > 0 else f"base:{plan.summary()}")
-            est = self.cache.get_query(self.stem_key, digest, cache_host, q.value)
-            if est is None:
-                # A host-less removal searches what is currently audible.
-                src = stems[q.host] if q.host else (mix_audio()[0] if sign > 0 else base)
-                est = self.query_sep.separate(src, sr, q.value,
-                                              lambda p: report(label, lo + (hi - lo) * p))
-                est = A.fit_length(A.match_channels(est, ch), n)
-                self.cache.put_query(self.stem_key, digest, cache_host, q.value, est)
-            base = base + sign * est
+            # A host-less removal searches what is currently audible.
+            cur = base
+            removing_from_result = sign < 0 and not q.host
+            est = query_est(q, cache_host,
+                            lambda: stems[q.host] if q.host else (
+                                mix_audio()[0] if sign > 0 else cur),
+                            label, lo, hi,
+                            length=cur.shape[-1] if removing_from_result else n)
+            if sign > 0 and q.fx:
+                est = A.fit_length(A.match_channels(
+                    FX.apply(est, sr, q.fx, lambda label, p: report(label, hi)), ch),
+                    round(n * FX.length_factor(q.fx)))
+            base = mix_in(base, est, sign)
         check()
 
-        # 5. Write.
+        # 7. Write.
         report("Writing", 0.97)
         out_dir = Path(output_dir) if output_dir else self.output_dir
-        tag = hashlib.sha1(f"{digest}|{prompt}".encode()).hexdigest()[:6]
+        # The summary covers what the prompt can't (the DAW's tempo for "at 150 bpm").
+        tag = hashlib.sha1(f"{digest}|{prompt}|{plan.summary()}".encode()).hexdigest()[:6]
         out = out_dir / f"{_slug(source.stem, 32)}__{_slug(prompt)}__{tag}.wav"
         A.save(out, base.astype(np.float32), sr)
         report("Done", 1.0)
-        return EngineResult(out, plan, sr, ch, n)
+        return EngineResult(out, plan, sr, ch, base.shape[-1])

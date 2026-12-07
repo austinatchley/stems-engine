@@ -23,6 +23,11 @@ def samplerate(path: str | Path) -> int:
     return sf.info(str(path)).samplerate
 
 
+def duration(path: str | Path) -> float:
+    """Seconds, from the file header: no decode."""
+    return sf.info(str(path)).duration
+
+
 def save(path: str | Path, audio: np.ndarray, sr: int) -> None:
     # 32-bit float WAV: no clipping when stems are summed/subtracted, and the
     # gain of the result matches the original clip exactly.

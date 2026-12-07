@@ -48,6 +48,9 @@ public:
     // Increments on every processBlock. If it stops moving while a preview is
     // playing, the host isn't processing the plugin (FL's Smart Disable).
     juce::uint32 getBlocksProcessed() const noexcept { return blocksProcessed.load(); }
+    // The host's tempo from the last processed block; 0 until the host reports one.
+    // Sent with prompts so "at 150 bpm" knows the clip's tempo.
+    double getHostBpm() const noexcept { return hostBpm.load(); }
 
     // ---- AudioProcessor
     void prepareToPlay (double sampleRate, int samplesPerBlock) override;
@@ -96,6 +99,7 @@ private:
     juce::AudioBuffer<float> previewBuffer;
     std::atomic<int> previewChannels { 0 };
     std::atomic<juce::uint32> blocksProcessed { 0 };
+    std::atomic<double> hostBpm { 0.0 };
 
     std::atomic<bool> shuttingDown { false };
     juce::ThreadPool backgroundPool { 2 };  // last member: destroyed first, waits for its jobs

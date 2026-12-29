@@ -15,6 +15,9 @@ silent (e.g. "vocals" on an instrumental) are skipped, not scored.
 
     python scripts/eval_separation.py path/to/songs --model htdemucs_ft --device auto
 
+A 12-stem DeFormer model (--model deformer_s) is scored on the same four stems:
+"other" in a prompt means all its other stems, so the numbers compare directly.
+
 Separation and scoring are separate functions, so scoring is unit-tested with
 the fake separators (tests/test_eval_separation.py). Work files (mixes, stem
 cache, outputs) go to a temporary folder that is deleted afterwards.
@@ -36,7 +39,7 @@ import numpy as np
 
 from stemprompt import audio as A
 from stemprompt.engine import Engine
-from stemprompt.planner import DEMUCS_4
+from stemprompt.planner import DEFORMER_12, DEMUCS_4
 
 STEMS = DEMUCS_4
 PEAK = 0.99             # mix peak after scaling
@@ -134,6 +137,12 @@ def separate_song(engine: Engine, mix_path: Path, combo_list: list[tuple[str, ..
     return outputs
 
 
+def scored_stems(engine: Engine) -> tuple[str, ...]:
+    """The true stems to score against: DeFormer's 12 are folded into four."""
+    stems = engine.available_stems
+    return DEMUCS_4 if stems == DEFORMER_12 else stems
+
+
 def find_songs(root: Path) -> list[Path]:
     return sorted(d for d in root.iterdir() if (d / "truth").is_dir())
 
@@ -147,9 +156,10 @@ class SongResult:
 
 def evaluate(root: Path, engine: Engine, work: Path, log=print) -> list[SongResult]:
     results = []
-    cl = combos(engine.available_stems)
+    stems = scored_stems(engine)
+    cl = combos(stems)
     for song in find_songs(root):
-        truth, sr = load_truth(song, engine.available_stems)
+        truth, sr = load_truth(song, stems)
         mix, truth, gain = build_mix(truth)
         mix_path = work / f"{len(results):03d}_mix.wav"
         A.save(mix_path, mix, sr)
@@ -202,10 +212,13 @@ def format_tables(results: list[SongResult], stems: tuple[str, ...] = STEMS) -> 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("songs", type=Path, help="Folder of song folders, each with truth/<stem>.wav")
-    p.add_argument("--model", default="htdemucs_ft", help="Demucs model (default htdemucs_ft)")
+    p.add_argument("--model", default="htdemucs_ft", help="Demucs model, or deformer_s / deformer_m (default htdemucs_ft)")
     p.add_argument("--device", default="auto", help="auto | cpu | cuda | cuda:N")
     p.add_argument("--shifts", type=int, default=1)
-    p.add_argument("--overlap", type=float, default=0.25)
+    p.add_argument("--overlap", type=float, default=None,
+                   help="Default 0.25 (Demucs) or 0.5 (DeFormer)")
+    p.add_argument("--precision", choices=["auto", "bf16", "fp16", "fp32"], default="auto",
+                   help="DeFormer only")
     p.add_argument("--segment", type=float, default=None, help="Seconds per chunk (bounds VRAM)")
     args = p.parse_args(argv)
 
@@ -213,17 +226,23 @@ def main(argv: list[str] | None = None) -> int:
         print(f"No song folders with a truth/ subfolder in {args.songs}", file=sys.stderr)
         return 2
 
-    from stemprompt.separators.demucs_sep import DemucsSeparator
-    sep = DemucsSeparator(args.model, args.device, shifts=args.shifts,
-                          overlap=args.overlap, segment=args.segment)
-    print(f"Model {args.model} on {sep.device}, shifts={args.shifts}, overlap={args.overlap}")
+    from stemprompt.separators.deformer_sep import DeFormerSeparator, is_deformer
+    if is_deformer(args.model):
+        sep = DeFormerSeparator(args.model, args.device, precision=args.precision,
+                                overlap=0.5 if args.overlap is None else args.overlap)
+        print(f"Model {args.model} on {sep.device}, {sep.precision}, overlap={sep.overlap}")
+    else:
+        from stemprompt.separators.demucs_sep import DemucsSeparator
+        sep = DemucsSeparator(args.model, args.device, shifts=args.shifts, segment=args.segment,
+                              overlap=0.25 if args.overlap is None else args.overlap)
+        print(f"Model {args.model} on {sep.device}, shifts={args.shifts}, overlap={sep.overlap}")
 
     with tempfile.TemporaryDirectory(prefix="stemprompt-eval-") as tmp:
         work = Path(tmp)
         engine = Engine(sep, None, work / "cache", work / "out")
         results = evaluate(args.songs, engine, work)
     print()
-    print(format_tables(results, sep.stems))
+    print(format_tables(results, scored_stems(engine)))
     return 0
 
 

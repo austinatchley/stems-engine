@@ -105,3 +105,23 @@ def test_end_to_end_with_fake_separator(tmp_path):
 
     table = ev.format_tables(results)
     assert "drums+bass" in table and "Mean over songs" in table
+
+
+def test_twelve_stem_model_is_scored_on_four(tmp_path):
+    """DeFormer's nine other stems are folded into "other"."""
+    from stemprompt.planner import DEFORMER_12
+
+    class Fake12(FakeStemSep):
+        stems = DEFORMER_12
+
+        def separate(self, audio, sr, progress=None):
+            four = super().separate(audio, sr, progress)
+            other = four.pop("other")
+            return {s: four.get(s, other / 9) for s in self.stems}
+
+    root = tmp_path / "songs"
+    write_song(root, "a", fake_truth())
+    engine = Engine(Fake12(), None, tmp_path / "cache", tmp_path / "out")
+    (result,) = ev.evaluate(root, engine, tmp_path, log=lambda *_: None)
+    assert len(result.scores) == 14
+    assert all(v > 60 for v in result.scores.values())

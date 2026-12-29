@@ -38,6 +38,19 @@ from . import fx as FX
 
 DEMUCS_4 = ("drums", "bass", "other", "vocals")
 DEMUCS_6 = ("drums", "bass", "other", "vocals", "guitar", "piano")
+# DeFormer's order. There is no "other": every sound belongs to a named stem.
+DEFORMER_12 = ("drums", "bass", "vocals", "piano", "ac_guitar", "e_guitar",
+               "wind", "pitched_perc", "keys", "sitar", "sfx", "strings")
+
+# How stems are shown, where the name isn't readable. Each label also works as
+# a prompt (it is one of the stem's synonyms).
+STEM_LABELS = {"ac_guitar": "acoustic guitar", "e_guitar": "electric guitar",
+               "pitched_perc": "pitched percussion", "sfx": "sound effects"}
+
+
+def label(stem: str) -> str:
+    return STEM_LABELS.get(stem, stem)
+
 
 # Phrases that name a whole Demucs stem.
 STEM_SYNONYMS: dict[str, tuple[str, ...]] = {
@@ -48,6 +61,25 @@ STEM_SYNONYMS: dict[str, tuple[str, ...]] = {
     "other": ("other", "other stem", "rest"),
     "guitar": ("guitar", "guitars"),
     "piano": ("piano", "pianos"),
+    # DeFormer only (a name counts only if the model has that stem).
+    "ac_guitar": ("ac_guitar", "acoustic guitar", "acoustic guitars", "acoustic"),
+    "e_guitar": ("e_guitar", "electric guitar", "electric guitars"),
+    "wind": ("wind", "winds", "wind instruments", "horns", "horn section", "brass",
+             "woodwind", "woodwinds"),
+    "pitched_perc": ("pitched_perc", "pitched percussion", "mallets", "bells"),
+    "keys": ("keys", "keyboard", "keyboards", "synth", "synths", "synthesizer",
+             "synthesizers"),
+    "sitar": ("sitar", "sitars"),
+    "sfx": ("sfx", "sound effects", "sound fx"),
+    "strings": ("strings", "string section", "orchestral strings"),
+}
+
+# Names that mean several stems on models that split them up. Used only when
+# the model has no stem of that name but has all of these.
+STEM_GROUPS: dict[str, tuple[str, ...]] = {
+    "guitar": ("ac_guitar", "e_guitar"),
+    # The same fold DeFormer's authors use to compare with 4-stem models.
+    "other": tuple(s for s in DEFORMER_12 if s not in ("drums", "bass", "vocals")),
 }
 
 # Phrases that name a group of stems: (include, exclude).
@@ -79,6 +111,29 @@ HOST_KEYWORDS: dict[str, tuple[str, ...]] = {
               "strings", "violin", "cello", "horn", "horns", "brass", "sax", "trumpet",
               "flute", "organ", "bell", "bells", "chord", "chords", "fx", "riser",
               "sweep", "vocal chop", "sample"),
+}
+
+# The same for DeFormer, following its training labels (e.g. harp counts as
+# acoustic guitar, sax as wind). Its weak spots: bells often land in keys and
+# risers in drums, so "riser" is left to search the whole mix.
+DEFORMER_HOST_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "drums": HOST_KEYWORDS["drums"],
+    "bass": HOST_KEYWORDS["bass"],
+    "vocals": HOST_KEYWORDS["vocals"] + ("vocal chop",),
+    "piano": ("piano",),
+    "ac_guitar": ("acoustic guitar", "strum", "nylon", "ukulele", "mandolin", "banjo",
+                  "harp", "harpsichord"),
+    "e_guitar": ("electric guitar", "lead guitar", "rhythm guitar", "guitar solo", "riff",
+                 "slide guitar", "pedal steel"),
+    "wind": ("horn", "horns", "brass", "sax", "saxophone", "trumpet", "trombone", "tuba",
+             "flute", "clarinet", "oboe", "bassoon", "accordion", "harmonica"),
+    "pitched_perc": ("bell", "bells", "marimba", "xylophone", "vibraphone", "glockenspiel",
+                     "celesta", "kalimba", "music box", "steel drum"),
+    "keys": ("synth", "pad", "pads", "lead", "pluck", "arp", "arpeggio", "organ", "keys",
+             "rhodes", "wurli", "electric piano", "clavinet"),
+    "sitar": ("sitar",),
+    "sfx": ("scratch", "scratches"),
+    "strings": ("string", "strings", "violin", "viola", "cello", "pizzicato"),
 }
 
 _FILLER = re.compile(
@@ -179,11 +234,11 @@ class Plan:
             bits.append("keep: full mix" + fx(groups[0][0]))
         elif self.keep_stems:
             bits.append("keep: " + ", ".join(
-                (" + " if chain else ", ").join(stems) + fx(chain) for chain, stems in groups))
+                (" + " if chain else ", ").join(map(label, stems)) + fx(chain) for chain, stems in groups))
         for t in self.add_queries:
-            bits.append(f"add: '{t.value}'" + (f" (from {t.host})" if t.host else "") + fx(t.fx))
+            bits.append(f"add: '{t.value}'" + (f" (from {label(t.host)})" if t.host else "") + fx(t.fx))
         for t in self.remove_queries:
-            bits.append(f"remove: '{t.value}'" + (f" (from {t.host})" if t.host else ""))
+            bits.append(f"remove: '{t.value}'" + (f" (from {label(t.host)})" if t.host else ""))
         return "; ".join(bits) if bits else "nothing selected"
 
     def to_dict(self) -> dict:
@@ -215,9 +270,20 @@ def _match_stem(term: str, available: tuple[str, ...]) -> str | None:
     return None
 
 
+def _match_group(term: str, available: tuple[str, ...]) -> tuple[str, ...]:
+    """Stems for a name this model splits up: "guitar" on a model with
+    acoustic and electric guitar stems. Empty if it isn't one."""
+    for name, members in STEM_GROUPS.items():
+        if (term in STEM_SYNONYMS[name] and name not in available
+                and set(members) <= set(available)):
+            return members
+    return ()
+
+
 def _route_query(term: str, available: tuple[str, ...]) -> str | None:
     best, best_len = None, 0
-    for stem, keys in HOST_KEYWORDS.items():
+    table = DEFORMER_HOST_KEYWORDS if "keys" in available else HOST_KEYWORDS
+    for stem, keys in table.items():
         if stem not in available:
             continue
         for k in keys:
@@ -307,10 +373,13 @@ def parse_prompt(prompt: str, available: tuple[str, ...] = DEMUCS_4,
             stems_in = available if stems_in == ("*",) else stems_in
         elif (s := _match_stem(term, available)) is not None:
             stems_in = (s,)
+        elif group := _match_group(term, available):
+            stems_in = group
         else:
             host = _route_query(term, available)
             # Words for a 6-stem-only instrument on a 4-stem model live in "other".
-            if host is None and any(w in term for w in ("guitar", "piano", "keys")):
+            if (host is None and "other" in available
+                    and any(w in term for w in ("guitar", "piano", "keys"))):
                 host = "other"
             q = Term("query", term, host)
             if mode == "include":

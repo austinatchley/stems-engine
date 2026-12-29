@@ -22,7 +22,7 @@ import numpy as np
 
 from . import audio as A
 from . import fx as FX
-from .planner import DEMUCS_4, Plan, parse_prompt
+from .planner import DEMUCS_4, Plan, label, parse_prompt
 from .separators import QuerySeparator, SeparatorUnavailable, StemSeparator
 
 StageProgress = Callable[[str, float], None]  # (stage label, overall 0..1)
@@ -171,10 +171,10 @@ class Engine:
         if plan.needs_text_model and self.query_sep is None:
             terms = ", ".join(f"'{q.value}'" for q in plan.add_queries + plan.remove_queries)
             return (f"Free-text queries aren't set up, so {terms} can't run. Use stem names "
-                    f"({', '.join(self.available_stems)}), or start the server with "
+                    f"({', '.join(map(label, self.available_stems))}), or start the server with "
                     "--text-backend audiosep.")
         if self.stem_sep is None and plan.needs_stems:
-            return "Demucs is not loaded on the server."
+            return "The separation model isn't loaded. See the server log."
         if plan.effects and (dep := FX.missing_dependency(plan.effects)):
             return (f"Pitch and tempo effects need the {dep} package on the server: "
                     f"pip install {dep}")
@@ -188,7 +188,7 @@ class Engine:
                report: StageProgress) -> dict[str, np.ndarray]:
         """Demucs stems for this file, from cache or freshly separated."""
         if self.stem_sep is None:
-            raise SeparatorUnavailable("Demucs is not loaded on the server.")
+            raise SeparatorUnavailable("The separation model isn't loaded. See the server log.")
         cached = self.cache.get_stems(self.stem_key, digest, self.stem_sep.stems)
         if cached is not None:
             report("Stems (cached)", 1.0)

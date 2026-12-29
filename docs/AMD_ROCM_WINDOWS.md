@@ -165,7 +165,7 @@ stemprompt-server
 ```
 Expected startup lines:
 - `device: {'device': 'cuda', ... 'gpu': 'AMD Radeon RX 6650 XT' ...}`
-- `demucs profile: ... htdemucs_ft ...` (8 GB is enough for the balanced preset)
+- `separation profile: ... htdemucs_ft ...` (8 GB is enough for the balanced preset)
 - a `warmed up in ...s` line
 
 The first start downloads the model weights (~320 MB). Then, in a second

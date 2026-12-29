@@ -44,6 +44,7 @@ backend/
     separators/
       base.py                    StemSeparator / QuerySeparator protocols
       demucs_sep.py              Demucs adapter
+      deformer_sep.py            DeFormer adapter (12 stems, optional, experimental)
       audiosep_sep.py            AudioSep adapter (text queries)
     registration.py              server.json: tells the plugin which Python to run
     testing.py                   fake separators for tests and --dev-fake-separators
@@ -272,6 +273,38 @@ the only things the engine depends on.
   mono↔stereo conversion, then converts back. Device is auto-picked:
   CUDA → MPS → CPU. Models: `htdemucs` (default, fast), `htdemucs_ft` (better,
   4× slower), `htdemucs_6s` (adds guitar/piano).
+- **DeFormer** (`deformer_sep.py`), experimental and opt-in: 12 stems (drums,
+  bass, vocals, piano, acoustic guitar, electric guitar, wind, pitched
+  percussion, keys, sitar, sound effects, strings).
+  - *License.* Code and weights are **CC-BY-NC 4.0: non-commercial use only**.
+    They aren't in this repo or its dependencies. The server prints the
+    install command if the package is missing; `--model deformer_s` downloads
+    the weights (~185 MB) on first use, pinned to one revision.
+  - *Prompts.* `guitar` means both guitar stems. The model has no "other", so
+    `other` means the nine stems that aren't drums, bass or vocals.
+    Free-text queries search inside the closest of the 12
+    (`DEFORMER_HOST_KEYWORDS`).
+  - *Cost.* `deformer_s` needs about 26 TFLOP per second of audio, against
+    0.044 for `htdemucs` (counted with PyTorch's FLOP counter). A 4-minute
+    song is ~6,300 TFLOP, so a GPU that peaks at 10.8 TFLOPS in fp32 (RX 6650
+    XT) needs 10 minutes *at best*; expect several times that. On a CPU it
+    takes hours. `deformer_m` is 3× heavier than `deformer_s`.
+  - *Memory.* The released code decodes all 12 stems as one batch and ran out
+    of memory on a 15 GB machine. `limit_memory` runs the same layers in
+    slices, with the same output. There is no CPU fallback: running out of
+    GPU memory is an error that suggests a Demucs model.
+  - *Precision.* `--precision`: bf16 on NVIDIA, fp32 on ROCm (RDNA2 has no
+    fast bf16). `fp16` is opt-in: faster on RDNA2 and half the temporary
+    memory, but it can overflow, in which case the job fails with a message. On
+    the real `deformer_s` weights with one synthetic full-scale clip, no layer
+    output exceeded 804 (fp16's limit is 65,504).
+  - *Cache.* 12 stems take three times the disk space of four: about 1 GB for
+    a 4-minute stereo song at 44.1 kHz.
+  - *Weak stems.* Pitched percussion and sound effects score near 0 dB in the
+    paper: bells tend to land in keys, risers in drums.
+  - **Not yet run on a GPU or on real music.** Checked so far: the real
+    `deformer_s` weights on CPU, one 4 s synthetic clip. To compare it with Demucs on the same four
+    stems: `python scripts/eval_separation.py songs --model deformer_s`.
 - **AudioSep** (`audiosep_sep.py`): 32 kHz mono model, run per channel to keep
   stereo. Not on PyPI: clone `Audio-AGI/AudioSep`, download its checkpoint,
   and start with `--text-backend audiosep --audiosep-root <clone>`.
@@ -540,9 +573,11 @@ UI work without real models: `stemprompt-server --dev-fake-separators`
    (`AMD_ROCM_WINDOWS.md`).
 2. Exercise the AudioSep adapter end-to-end, then add a SAM Audio adapter and
    compare them on real material.
-3. LLM planner fallback for prompts the rules can't parse. Show its plan
+3. Decide whether DeFormer (§4.3) is worth its cost: run it on a GPU and
+   compare it with `htdemucs_ft` using the eval script.
+4. LLM planner fallback for prompts the rules can't parse. Show its plan
    before running.
-4. A/B preview: toggle between the source and the result at the same
+5. A/B preview: toggle between the source and the result at the same
    position.
 
 Done: server auto-start and settings panel (§5.2b), preview playback, live

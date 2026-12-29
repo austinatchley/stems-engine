@@ -216,7 +216,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--quality", choices=["auto", "fast", "balanced", "best"], default="auto",
                    help="auto = balanced on GPUs with >=6 GB VRAM, fast otherwise")
     p.add_argument("--model", default=None,
-                   help="Override the Demucs model (htdemucs, htdemucs_ft, htdemucs_6s, ...)")
+                   help="Override the model: htdemucs, htdemucs_ft, htdemucs_6s, ... or "
+                        "deformer_s / deformer_m (12 stems, experimental, installed "
+                        "separately, non-commercial license)")
+    p.add_argument("--precision", choices=["auto", "bf16", "fp16", "fp32"], default="auto",
+                   help="DeFormer only. auto = fp32 on ROCm, bf16 on NVIDIA")
     p.add_argument("--shifts", type=int, default=None, help="Override Demucs shifts")
     p.add_argument("--segment", type=float, default=None,
                    help="Demucs chunk length in seconds; lower = less VRAM")
@@ -258,6 +262,7 @@ def load_engine(args, set_stage: Callable[[str], None]) -> tuple[Engine, dict]:
                 {"device": "cpu", "backend": "cpu", "profile": {"model": "fake"}})
 
     from . import gpu
+    from .separators.deformer_sep import DeFormerSeparator, is_deformer
     from .separators.demucs_sep import DemucsSeparator
 
     set_stage("Checking hardware")
@@ -274,11 +279,20 @@ def load_engine(args, set_stage: Callable[[str], None]) -> tuple[Engine, dict]:
                           profile.overlap,
                           args.segment if args.segment is not None else profile.segment)
     print(f"[stemprompt] device: {dinfo}", flush=True)
-    print(f"[stemprompt] demucs profile: {profile}", flush=True)
+    if is_deformer(profile.model):  # Demucs' shifts/overlap/segment don't apply
+        profile = gpu.Profile(profile.model, shifts=1, overlap=0.5)
+    print(f"[stemprompt] separation profile: {profile}", flush=True)
 
     try:
         set_stage(f"Loading {profile.model} (first run downloads it)")
-        stem_sep = DemucsSeparator.from_profile(profile, device)
+        if is_deformer(profile.model):
+            if device == "cpu":
+                print("[stemprompt] WARNING: DeFormer on a CPU takes hours per song. "
+                      "Use a GPU, or a Demucs model.", flush=True)
+            stem_sep = DeFormerSeparator(profile.model, device, overlap=profile.overlap,
+                                         precision=args.precision)
+        else:
+            stem_sep = DemucsSeparator.from_profile(profile, device)
         if device != "cpu" and not args.no_warmup:
             set_stage("Warming up GPU")
             print(f"[stemprompt] warmed up in {stem_sep.warmup():.1f}s", flush=True)
@@ -287,8 +301,8 @@ def load_engine(args, set_stage: Callable[[str], None]) -> tuple[Engine, dict]:
         print(f"[stemprompt] WARNING: {e}", flush=True)
     except Exception as e:
         raise RuntimeError(
-            f"Could not load Demucs model '{profile.model}': {e}. The first run downloads "
-            "the weights (htdemucs ~80 MB, htdemucs_ft ~320 MB); check your connection "
+            f"Could not load model '{profile.model}': {e}. The first run downloads "
+            "the weights (htdemucs ~80 MB, htdemucs_ft ~320 MB, deformer_s ~185 MB); check your connection "
             "or pass --model.") from e
 
     query_sep = None

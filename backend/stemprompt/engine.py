@@ -1,12 +1,15 @@
 """Executes a Plan against a source file and writes one WAV.
 
 Order of events in `run` (cheap checks first, audio decoded only when needed):
-    validate file -> plan the prompt -> can this server run it? -> hash the file
+    validate file and region -> plan the prompt -> can this server run it? -> hash the file
       -> Demucs stems (cache, else decode + separate + make consistent + cache)
       -> group kept stems by effect chain -> hosted removals -> effects
       -> text queries (cached per file+host+query; additions get their effects)
       -> write float32 WAV, same rate/channels as the source; same length
          unless a tempo effect changes it (Plan.length_factor)
+
+With a region (seconds in the source), only that part is decoded, separated
+and written: "the source" above is then the region.
 """
 
 from __future__ import annotations
@@ -22,7 +25,7 @@ import numpy as np
 
 from . import audio as A
 from . import fx as FX
-from .planner import DEMUCS_4, Plan, label, parse_prompt
+from .planner import DEMUCS_4, Plan, PlanError, label, parse_prompt
 from .separators import QuerySeparator, SeparatorUnavailable, StemSeparator
 
 StageProgress = Callable[[str, float], None]  # (stage label, overall 0..1)
@@ -30,6 +33,32 @@ StageProgress = Callable[[str, float], None]  # (stage label, overall 0..1)
 # Bump when cached stems would come out differently for the same file and
 # separator settings. 2: stems are made mixture-consistent before caching.
 STEM_CACHE_VERSION = 2
+
+# Extra audio separated on each side of a region, then cut off: separators do
+# worse at the edges of what they're given.
+REGION_CONTEXT_S = 1.0
+MIN_REGION_S = 0.1
+
+Region = tuple[int, int]  # [start, stop) in source samples
+
+
+def resolve_region(source: Path, start: float | None, end: float | None) -> Region | None:
+    """Seconds -> samples, clamped to the clip. None means the whole clip."""
+    if start is None and end is None:
+        return None
+    sr, total = A.samplerate(source), A.frames(source)
+    a = 0.0 if start is None else start
+    b = total / sr if end is None else end
+    if not (np.isfinite(a) and np.isfinite(b)):
+        raise PlanError("The selection isn't valid.")
+    lo, hi = max(0, round(a * sr)), min(total, round(b * sr))
+    if lo >= total:
+        raise PlanError("The selection is past the end of the clip.")
+    if (lo, hi) == (0, total):
+        return None
+    if hi - lo < MIN_REGION_S * sr:
+        raise PlanError("The selection is too short.")
+    return lo, hi
 
 
 def _cancellable(progress: StageProgress | None, cancelled: Callable[[], bool]) -> StageProgress:
@@ -99,6 +128,44 @@ class StemCache:
         for s, a in stems.items():
             _save_npy_atomic(d / f"{s}.npy", a)
 
+    @staticmethod
+    def region_id(digest: str, region: Region | None) -> str:
+        return digest if region is None else f"{digest}_{region[0]}-{region[1]}"
+
+    def _covering(self, key: str, digest: str, region: Region | None,
+                  stems: tuple[str, ...]) -> tuple[Path, int] | None:
+        """(folder, its first sample) of cached stems that contain the region:
+        the region itself, the whole clip, or a larger region of it."""
+        exact = self.region_id(digest, region)
+        if self.has_stems(key, exact, stems):
+            return self._dir(key, exact), region[0] if region else 0
+        if region is None:
+            return None
+        if self.has_stems(key, digest, stems):
+            return self._dir(key, digest), 0
+        for d in self._dir(key, digest).parent.glob(f"{digest}_*-*"):
+            lo, hi = map(int, d.name.rsplit("_", 1)[1].split("-"))
+            if lo <= region[0] and region[1] <= hi and self.has_stems(key, d.name, stems):
+                return d, lo
+        return None
+
+    def covers(self, key: str, digest: str, region: Region | None,
+               stems: tuple[str, ...]) -> bool:
+        return self._covering(key, digest, region, stems) is not None
+
+    def get_region(self, key: str, digest: str, region: Region | None,
+                   stems: tuple[str, ...]) -> dict | None:
+        """Cached stems for the region, cut from a longer entry if needed."""
+        found = self._covering(key, digest, region, stems)
+        if found is None:
+            return None
+        d, offset = found
+        if region is None:
+            return self.get_stems(key, digest, stems)
+        lo, hi = region[0] - offset, region[1] - offset
+        # Memory-mapped, so a short region of a long song only reads that part.
+        return {s: np.array(np.load(d / f"{s}.npy", mmap_mode="r")[:, lo:hi]) for s in stems}
+
     def _qfile(self, key: str, digest: str, host: str | None, query: str) -> Path:
         qkey = hashlib.sha1(f"{host}|{query}".encode()).hexdigest()[:16]
         return self._dir(key, digest) / f"q_{qkey}.npy"
@@ -128,17 +195,27 @@ def _slug(text: str, maxlen: int = 40) -> str:
 
 
 class _LazyAudio:
-    """Decodes the source at most once, and only if a step actually needs it
-    (a cached-stems job that only sums stems never decodes the file)."""
+    """Decodes the source (or its region) at most once, and only if a step
+    actually needs it (a cached-stems job that only sums stems never decodes)."""
 
-    def __init__(self, path: Path):
-        self.path = path
+    def __init__(self, path: Path, region: Region | None = None):
+        self.path, self.region = path, region
         self._audio: tuple[np.ndarray, int] | None = None
 
     def __call__(self) -> tuple[np.ndarray, int]:
         if self._audio is None:
-            self._audio = A.load(self.path)
+            self._audio = A.load(self.path, *(self.region or ()))
         return self._audio
+
+    def with_context(self) -> tuple[np.ndarray, int]:
+        """The region with REGION_CONTEXT_S more on each side where the clip has
+        it, and how many of those samples come before the region."""
+        if self.region is None:
+            return self()[0], 0
+        lo, hi = self.region
+        pad = round(REGION_CONTEXT_S * A.samplerate(self.path))
+        first = max(0, lo - pad)
+        return A.load(self.path, first, min(A.frames(self.path), hi + pad))[0], lo - first
 
 
 class Engine:
@@ -186,23 +263,26 @@ class Engine:
 
     def _stems(self, mix_audio: _LazyAudio, digest: str,
                report: StageProgress) -> dict[str, np.ndarray]:
-        """Demucs stems for this file, from cache or freshly separated."""
+        """Demucs stems for this file or region, from cache or freshly separated."""
         if self.stem_sep is None:
             raise SeparatorUnavailable("The separation model isn't loaded. See the server log.")
-        cached = self.cache.get_stems(self.stem_key, digest, self.stem_sep.stems)
+        region = mix_audio.region
+        cached = self.cache.get_region(self.stem_key, digest, region, self.stem_sep.stems)
         if cached is not None:
             report("Stems (cached)", 1.0)
             return cached
         report("Loading audio", 0.0)
         mix, sr = mix_audio()
+        wide, before = mix_audio.with_context()
         report("Separating stems", 0.0)
         if hasattr(self.stem_sep, "on_fallback"):  # surface OOM fallbacks in the plugin
             self.stem_sep.on_fallback = lambda msg: report(msg, 0.0)
-        stems = self.stem_sep.separate(mix, sr, lambda p: report("Separating stems", p))
+        stems = self.stem_sep.separate(wide, sr, lambda p: report("Separating stems", p))
         ch, n = mix.shape
-        stems = {s: A.fit_length(A.match_channels(a, ch), n) for s, a in stems.items()}
+        stems = {s: A.fit_length(A.match_channels(a, ch)[:, before:], n)
+                 for s, a in stems.items()}
         stems = make_consistent(mix, stems)
-        self.cache.put_stems(self.stem_key, digest, stems)
+        self.cache.put_stems(self.stem_key, self.cache.region_id(digest, region), stems)
         return stems
 
     def has_cached_stems(self, source: str | Path) -> bool:
@@ -211,23 +291,26 @@ class Engine:
         return self.cache.has_stems(self.stem_key, A.file_digest(source), self.stem_sep.stems)
 
     def prepare(self, source: str | Path, progress: StageProgress | None = None,
-                cancelled: Callable[[], bool] = lambda: False) -> None:
+                cancelled: Callable[[], bool] = lambda: False,
+                start: float | None = None, end: float | None = None) -> None:
         """Speculatively separate a clip as soon as it is dropped, so the real
         job (submitted once the prompt is typed) only has to combine stems."""
         report = _cancellable(progress, cancelled)
         source = Path(source)
         if self.stem_sep is None or not source.is_file():
             return
+        region = resolve_region(source, start, end)
         digest = A.file_digest(source)
-        if self.cache.has_stems(self.stem_key, digest, self.stem_sep.stems):
+        if self.cache.covers(self.stem_key, digest, region, self.stem_sep.stems):
             report("Stems (cached)", 1.0)
             return
-        self._stems(_LazyAudio(source), digest, report)
+        self._stems(_LazyAudio(source, region), digest, report)
 
     def run(self, source: str | Path, prompt: str,
             progress: StageProgress | None = None,
             cancelled: Callable[[], bool] = lambda: False,
-            output_dir: Path | None = None, bpm: float | None = None) -> EngineResult:
+            output_dir: Path | None = None, bpm: float | None = None,
+            start: float | None = None, end: float | None = None) -> EngineResult:
         report = _cancellable(progress, cancelled)
 
         def check():
@@ -240,13 +323,15 @@ class Engine:
             raise FileNotFoundError(f"Source file not found: {source}")
         if source.suffix.lower() not in A.SUPPORTED_EXTS:
             raise ValueError(f"Unsupported file type: {source.suffix}")
+        region = resolve_region(source, start, end)
         plan = self.plan(prompt, bpm)
         if (why := self.problem(plan)) is not None:
             raise SeparatorUnavailable(why)
 
         report("Reading clip", 0.02)
         digest = A.file_digest(source)
-        mix_audio = _LazyAudio(source)
+        mix_audio = _LazyAudio(source, region)
+        clip_id = self.cache.region_id(digest, region)  # query cache and file name
         sr = A.samplerate(source)
 
         # 2. Stems: from the cache, else decode + separate (+ consistent, cached).
@@ -272,12 +357,12 @@ class Engine:
             ch, n = some.shape if some is not None else mix_audio()[0].shape
 
         def query_est(q, cache_host, src_fn, label, lo, hi, length=n):
-            est = self.cache.get_query(self.stem_key, digest, cache_host, q.value)
+            est = self.cache.get_query(self.stem_key, clip_id, cache_host, q.value)
             if est is None:
                 est = self.query_sep.separate(src_fn(), sr, q.value,
                                               lambda p: report(label, lo + (hi - lo) * p))
                 est = A.fit_length(A.match_channels(est, ch), length)
-                self.cache.put_query(self.stem_key, digest, cache_host, q.value, est)
+                self.cache.put_query(self.stem_key, clip_id, cache_host, q.value, est)
             return A.fit_length(est, length)
 
         def mix_in(a: np.ndarray, b: np.ndarray, sign: int = 1) -> np.ndarray:
@@ -342,8 +427,10 @@ class Engine:
         report("Writing", 0.97)
         out_dir = Path(output_dir) if output_dir else self.output_dir
         # The summary covers what the prompt can't (the DAW's tempo for "at 150 bpm").
-        tag = hashlib.sha1(f"{digest}|{prompt}|{plan.summary()}".encode()).hexdigest()[:6]
-        out = out_dir / f"{_slug(source.stem, 32)}__{_slug(prompt)}__{tag}.wav"
+        tag = hashlib.sha1(f"{clip_id}|{prompt}|{plan.summary()}".encode()).hexdigest()[:6]
+        # The start time tells the user where to place the result on the Playlist.
+        at = f"__from-{region[0] / sr:.2f}s" if region else ""
+        out = out_dir / f"{_slug(source.stem, 32)}__{_slug(prompt)}{at}__{tag}.wav"
         A.save(out, base.astype(np.float32), sr)
         report("Done", 1.0)
         return EngineResult(out, plan, sr, ch, base.shape[-1])

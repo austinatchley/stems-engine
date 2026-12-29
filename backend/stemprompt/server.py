@@ -36,17 +36,23 @@ from .separators import SeparatorUnavailable
 DEFAULT_PORT = 47800
 
 
-class PlanRequest(BaseModel):
+class RegionRequest(BaseModel):
+    """The part of the source to use, in seconds. Leave out for the whole clip."""
+    start: float | None = None
+    end: float | None = None
+
+
+class PlanRequest(RegionRequest):
     prompt: str
     bpm: float | None = None          # the DAW's tempo, for "at 150 bpm"
     source_path: str | None = None    # lets the reply say how long the result is
 
 
-class PrepareRequest(BaseModel):
+class PrepareRequest(RegionRequest):
     source_path: str
 
 
-class JobRequest(BaseModel):
+class JobRequest(RegionRequest):
     source_path: str
     prompt: str
     output_dir: str | None = None
@@ -98,13 +104,16 @@ def _mmss(seconds: float) -> str:
     return f"{m}:{s:02d}"
 
 
-def length_note(factor: float, source_path: str | None) -> str | None:
+def length_note(factor: float, source_path: str | None, start: float | None = None,
+                end: float | None = None) -> str | None:
     """'result 2:24, 0:12 shorter' when a tempo effect changes the length,
     read from the clip's header (no decode). None when nothing changes."""
     if abs(factor - 1) < 1e-6:
         return None
     try:
         dur = A.duration(source_path) if source_path else None
+        if dur is not None:
+            dur = min(dur, dur if end is None else end) - max(0.0, start or 0.0)
     except Exception:
         dur = None
     if dur is None:
@@ -150,7 +159,10 @@ def create_app(engine: Engine | None = None, info: dict | None = None,
         _, jobs = need_ready()
         if not Path(req.source_path).is_file():
             raise HTTPException(400, f"Source file not found: {req.source_path}")
-        return jobs.prepare(req.source_path).to_dict()
+        try:
+            return jobs.prepare(req.source_path, req.start, req.end).to_dict()
+        except PlanError as e:
+            raise HTTPException(400, str(e))
 
     @app.post("/plan")
     def plan(req: PlanRequest):
@@ -161,7 +173,7 @@ def create_app(engine: Engine | None = None, info: dict | None = None,
             raise HTTPException(400, str(e))
         why = eng.problem(plan)
         d = {**plan.to_dict(), "runnable": why is None, "problem": why}
-        if (note := length_note(plan.length_factor, req.source_path)):
+        if (note := length_note(plan.length_factor, req.source_path, req.start, req.end)):
             d["summary"] += f"; {note}"
         return d
 
@@ -171,7 +183,8 @@ def create_app(engine: Engine | None = None, info: dict | None = None,
         if not Path(req.source_path).is_file():
             raise HTTPException(400, f"Source file not found: {req.source_path}")
         try:
-            job = jobs.submit(req.source_path, req.prompt, req.output_dir, req.bpm or None)
+            job = jobs.submit(req.source_path, req.prompt, req.output_dir, req.bpm or None,
+                              req.start, req.end)
         except PlanError as e:
             raise HTTPException(400, str(e))
         return job.to_dict()

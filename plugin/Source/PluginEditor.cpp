@@ -24,12 +24,15 @@ StemPromptEditor::StemPromptEditor (StemPromptProcessor& p)
 
     sourceView.onFileDropped = [this] (const juce::File& f)
     {
+        ++regionGeneration;
         processor.setSourceFile (f);
         processor.prepareSource (f);  // server starts separating while you type
         statusLabel.setText ({}, juce::dontSendNotification);
         schedulePlanPreview();  // the result length in the interpretation depends on the clip
     };
     sourceView.setFile (processor.getSourceFile());
+    sourceView.setRegion (processor.getSourceRegion());
+    sourceView.onRegionChanged = [this] (ClipRegion r) { regionChanged (r); };
     addAndMakeVisible (sourceView);
 
     promptBox.setTextToShowWhenEmpty ("e.g. drums without the kick, everything except vocals",
@@ -273,6 +276,26 @@ void StemPromptEditor::showPreviewStatus()
                          juce::dontSendNotification);
 }
 
+// ----------------------------------------------------------------- selecting a part
+
+void StemPromptEditor::regionChanged (ClipRegion region)
+{
+    processor.setSourceRegion (region);
+    schedulePlanPreview();  // the result length depends on the selection
+
+    // Stop separating the old selection now, and start on the new one once the
+    // user has settled on it.
+    processor.cancelPrepare();
+    const int generation = ++regionGeneration;
+    juce::Component::SafePointer<StemPromptEditor> safe (this);
+    juce::Timer::callAfterDelay (700, [safe, generation]
+    {
+        if (safe != nullptr && safe->regionGeneration == generation)
+            safe->processor.prepareSource (safe->sourceView.getFile(),
+                                           safe->sourceView.getRegion());
+    });
+}
+
 // ----------------------------------------------------------------- live prompt preview
 
 void StemPromptEditor::schedulePlanPreview()
@@ -307,7 +330,8 @@ void StemPromptEditor::requestPlanPreview (int generation)
     const auto url = processor.getSettings().serverUrl();
     const auto bpm = processor.getHostBpm();
     const auto source = processor.getSourceFile();
-    processor.runInBackground ([safe, url, prompt, generation, bpm, source]
+    const auto region = processor.getSourceRegion();
+    processor.runInBackground ([safe, url, prompt, generation, bpm, source, region]
     {
         auto body = std::make_unique<juce::DynamicObject>();
         body->setProperty ("prompt", prompt);
@@ -315,6 +339,11 @@ void StemPromptEditor::requestPlanPreview (int generation)
             body->setProperty ("bpm", bpm);  // for "at 150 bpm"
         if (source.existsAsFile())
             body->setProperty ("source_path", source.getFullPathName());  // result length
+        if (! region.isWhole())
+        {
+            body->setProperty ("start", region.start);
+            body->setProperty ("end", region.end);
+        }
         auto r = BackendClient (url).post ("/plan", juce::var (body.release()), 1500);
         juce::MessageManager::callAsync ([safe, r, generation]
         {
@@ -379,7 +408,8 @@ void StemPromptEditor::startOrCancel()
         return;
     }
     processor.stopPreview();
-    runner.start (source, prompt, processor.getHostBpm());
+    ++regionGeneration;  // the job itself separates: no need to pre-separate
+    runner.start (source, prompt, processor.getHostBpm(), sourceView.getRegion());
 }
 
 void StemPromptEditor::changeListenerCallback (juce::ChangeBroadcaster*)
@@ -422,8 +452,14 @@ void StemPromptEditor::refreshFromStatus()
     {
         case State::idle:  statusLabel.setText ({}, juce::dontSendNotification); break;
         case State::error: statusLabel.setText (s.error, juce::dontSendNotification); checkServer(); break;
-        case State::done:  statusLabel.setText ("Done. Press Play, or drag the result into FL.",
-                                                juce::dontSendNotification); break;
+        case State::done:
+            statusLabel.setText ("Done. Press Play, or drag the result into FL."
+                                     + (s.sourceStart > 0.0
+                                            ? " It starts at " + ClipView::formatTime (s.sourceStart)
+                                                  + " in the clip."
+                                            : juce::String()),
+                                 juce::dontSendNotification);
+            break;
         default:           statusLabel.setText (s.stage, juce::dontSendNotification); break;
     }
 

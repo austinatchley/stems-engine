@@ -18,7 +18,9 @@ public:
 
     // ---- per-project state (saved in the .flp)
     juce::File getSourceFile() const;
-    void setSourceFile (const juce::File&);
+    void setSourceFile (const juce::File&);  // also selects the whole clip
+    ClipRegion getSourceRegion() const;
+    void setSourceRegion (ClipRegion);
     juce::String getPrompt() const;
     void setPrompt (const juce::String&);
     juce::File getResultFile() const;
@@ -30,9 +32,11 @@ public:
 
     JobRunner& getJobRunner() noexcept { return jobRunner; }
 
-    // Tell the server to start separating a newly dropped clip right away.
-    // Cancels the pre-separation of the previously dropped clip, if still running.
-    void prepareSource (const juce::File&);
+    // Tell the server to start separating a newly dropped clip (or a newly
+    // selected part of it) right away. Cancels the previous pre-separation.
+    void prepareSource (const juce::File&, ClipRegion = {});
+    // Cancel the pre-separation, so a new selection doesn't wait for the old one.
+    void cancelPrepare();
 
     // Short-lived HTTP side tasks (prepare-on-drop, health checks). Owned here,
     // not detached, so the host can't unload the plugin while one is running.
@@ -87,6 +91,7 @@ private:
     mutable juce::CriticalSection settingsLock;
     AppSettings settings;
 
+    void deletePreviousPrepare (const juce::String& serverUrl);
     juce::CriticalSection prepareLock;
     juce::String lastPrepareId;
     std::atomic<int> prepareGeneration { 0 };

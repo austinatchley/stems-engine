@@ -57,10 +57,12 @@ plugin/
   Source/
     PluginProcessor.{h,cpp}      pass-through audio, owns JobRunner, saves state
     PluginEditor.{h,cpp}         UI layout and wiring
-    ClipView.{h,cpp}             waveform tile; drop target / drag source
+    ClipView.{h,cpp}             waveform tile; drop target / drag source; part selection
+    ClipRegion.h                 selected part + drag maths (no JUCE, tested)
     JobRunner.{h,cpp}            background thread: submit, poll, cancel
     BackendClient.{h,cpp}        blocking JSON-over-HTTP (juce::URL)
   tools/smoke_test.cpp           headless JobRunner test against a live server
+  tools/region_test.cpp          tests for ClipRegion.h
 ```
 
 ## 3. HTTP API (v0)
@@ -71,12 +73,17 @@ plugin shows `detail` as-is, so messages are written for musicians.
 | Method | Path | Body | Returns |
 |---|---|---|---|
 | GET | `/health` | – | `{status: loading\|ok\|error, stage, error, version, pid, device, backend, gpu, vram_gb, profile, gpu_hint}`; when ok also `stems[], stem_model, text_model, output_dir, queued` |
-| POST | `/prepare` | `{source_path}` | 202 + Job (`kind: "prepare"`). Pre-separates stems; duplicates merged |
-| POST | `/plan` | `{prompt, bpm?, source_path?}` | Plan dict incl. `summary`, `runnable`, `problem`, `stem_fx`, `length_factor` (dry run, no audio). `bpm` is the DAW's tempo; with `source_path` the summary also says how long the result is |
-| POST | `/jobs` | `{source_path, prompt, output_dir?, bpm?}` | 202 + Job |
+| POST | `/prepare` | `{source_path, start?, end?}` | 202 + Job (`kind: "prepare"`). Pre-separates stems; duplicates merged |
+| POST | `/plan` | `{prompt, bpm?, source_path?, start?, end?}` | Plan dict incl. `summary`, `runnable`, `problem`, `stem_fx`, `length_factor` (dry run, no audio). `bpm` is the DAW's tempo; with `source_path` the summary also says how long the result is |
+| POST | `/jobs` | `{source_path, prompt, output_dir?, bpm?, start?, end?}` | 202 + Job |
 | GET | `/jobs/{id}` | – | Job |
 | DELETE | `/jobs/{id}` | – | Job (cancel requested) |
 | POST | `/shutdown` | – | 202; the server exits (used by the plugin's Settings panel) |
+
+`start` and `end` select part of the clip, in seconds; either can be left out
+to mean the clip's own edge, and both left out means the whole clip (§4.2c).
+Values past the clip are clamped. A selection that is entirely outside the clip
+or under 0.1 s gets a 400.
 
 **Startup.** The server binds its port first and loads the model in a
 background thread. `/health` answers right away with `status: "loading"` and
@@ -263,6 +270,25 @@ filters are zero-phase (`sosfiltfilt`), and the reverb uses fixed seeds, so
 the same prompt always gives the same file. No GPL code is involved
 (Rubber Band and pedalboard were ruled out for that reason).
 
+### 4.2c Processing part of a clip
+
+A job with a region decodes, separates and writes only that part, so time and
+memory follow the selection's length rather than the song's.
+
+- **Context.** Separators do worse at the edges of what they are given, so
+  `REGION_CONTEXT_S` (1 s) more is separated on each side where the clip has
+  it, then cut off. The result is exactly the selection.
+- **Cache.** A region's stems are stored in `<sha1>_<first>-<last>` (samples)
+  next to the whole clip's `<sha1>`, whose format is unchanged. A lookup
+  accepts any entry that contains the region: the whole clip, or a larger
+  region. So narrowing a selection is instant; extending or moving it past what
+  was separated is a new separation. Cached stems are memory-mapped, so only
+  the needed part is read. Query estimates are cached per region.
+- **Result.** It starts at the *selection's* start, not the clip's. The file
+  name says where (`…__from-12.50s__…`) and so does the plugin's status line.
+- **MP3.** Seeking into an MP3 returns some silence first, so MP3s are decoded
+  from the beginning and cut. Other formats seek directly.
+
 ### 4.3 Separators
 
 The `StemSeparator` and `QuerySeparator` protocols in `separators/base.py` are
@@ -414,6 +440,14 @@ picks up the current status.
 - `ClipView(source)`: `FileDragAndDropTarget` for wav/aif/flac/ogg/mp3, with
   an `AudioThumbnail` waveform so you can confirm the right clip went in.
   A drop immediately sends `POST /prepare`.
+- **Selecting a part** (source view): drag across the waveform to select, drag
+  an edge to resize, drag the middle to slide the selection along the clip.
+  Shift makes the drag ten times finer; double-click selects the whole clip
+  again. The unselected part is dimmed and the label shows start, end and
+  length. The selection is saved in the project, is reset by dropping another
+  clip, and can't be changed while a job runs. Changing it cancels the
+  pre-separation in progress and, after 700 ms without another change, starts
+  one for the new selection.
 - Prompt `TextEditor`: Enter submits. 350 ms after you stop typing, it calls
   `POST /plan` and shows "Will keep: …", so you see the interpretation before
   running anything. The line has room for two rows of text.
@@ -556,6 +590,9 @@ build/stemprompt_smoke_artefacts/Release/stemprompt_smoke loop.wav "drums withou
 # or let it launch one, like the plugin does:
 build/stemprompt_smoke_artefacts/Release/stemprompt_smoke loop.wav "drums" 47800 --autostart
 ```
+The selection maths has its own test, `build/stemprompt_region_test`, built by
+the same option. The smoke test takes `--region <start> <end>` (seconds).
+
 UI work without real models: `stemprompt-server --dev-fake-separators`
 (hidden flag) serves sine-wave stand-ins instantly.
 
@@ -568,6 +605,7 @@ UI work without real models: `stemprompt-server --dev-fake-separators`
    - preview playback and its status line, including the Smart Disable
      message
    - Separate disabled for a prompt the server can't run
+   - selecting part of a clip (§5.2)
 
    Then adjust `auto_profile`'s thresholds to the measured timings
    (`AMD_ROCM_WINDOWS.md`).

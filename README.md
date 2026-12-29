@@ -2,6 +2,7 @@
 
 Text-prompted stem separation for FL Studio (and any VST3 host).
 Drag a clip into the plugin, type `drums without the kick`, drag one WAV back out.
+Only need a few bars? Drag across the waveform to process just that part.
 
 - `backend/`: Python server (FastAPI, Demucs, optional AudioSep for free-text queries)
 - `plugin/`: JUCE 8 VST3 / Standalone

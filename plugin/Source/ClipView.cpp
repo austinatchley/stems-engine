@@ -7,6 +7,9 @@ namespace
     const juce::Colour accent   { 0xffff9f1c };
     const juce::Colour wave     { 0xff7fc8f8 };
     const juce::Colour textDim  { 0xff8a939e };
+
+    constexpr float edgePixels = 6.0f;  // how close to an edge counts as on it
+    constexpr double fineDrag = 0.1;    // Shift
 }
 
 ClipView::ClipView (Mode m, juce::AudioFormatManager& fm, juce::AudioThumbnailCache& cache)
@@ -31,6 +34,8 @@ bool ClipView::isSupportedAudioFile (const juce::File& f)
 void ClipView::setFile (const juce::File& f)
 {
     file = f;
+    region = {};
+    selecting = canDrag = false;
     if (isSupportedAudioFile (f))
         thumbnail.setSource (new juce::FileInputSource (f));
     else
@@ -51,22 +56,27 @@ void ClipView::paint (juce::Graphics& g)
     g.setColour (dragHover ? accent : outline);
     g.drawRoundedRectangle (r, 6.0f, dragHover ? 2.0f : 1.0f);
 
-    auto area = getLocalBounds().reduced (10, 8);
-    auto label = area.removeFromBottom (16);
+    auto area = waveArea();
+    auto label = getLocalBounds().reduced (10, 8).removeFromBottom (16);
 
     if (thumbnail.getTotalLength() > 0.0)
     {
         g.setColour (wave);
         thumbnail.drawChannels (g, area, 0.0, thumbnail.getTotalLength(), 1.0f);
+        if (canSelect() && ! region.isWhole())
+            paintRegion (g);
 
         g.setColour (juce::Colours::white);
         g.setFont (juce::FontOptions (13.0f));
+        const auto hint = mode == Mode::result ? juce::String ("drag to Playlist  ->")
+                        : region.isWhole()
+                            ? formatTime (thumbnail.getTotalLength()) + "  |  drag to select a part"
+                            : formatTime (region.start) + " - " + formatTime (region.end)
+                                  + "  (" + juce::String (region.length(), 2) + " s)";
+        const auto hintArea = label.removeFromRight (label.getWidth() / 2);
         g.drawFittedText (file.getFileName(), label, juce::Justification::centredLeft, 1);
-
-        g.setColour (textDim);
-        auto hint = mode == Mode::result ? "drag to Playlist  ->"
-                                         : juce::String (thumbnail.getTotalLength(), 2) + " s";
-        g.drawText (hint, label, juce::Justification::centredRight);
+        g.setColour (region.isWhole() ? textDim : accent);
+        g.drawFittedText (hint, hintArea, juce::Justification::centredRight, 1);
     }
     else
     {
@@ -76,8 +86,114 @@ void ClipView::paint (juce::Graphics& g)
     }
 }
 
+// ------------------------------------------------------------------ selecting a part
+
+juce::String ClipView::formatTime (double seconds)
+{
+    const auto hundredths = (juce::int64) std::llround (juce::jmax (0.0, seconds) * 100.0);
+    return juce::String (hundredths / 6000) + ":"
+         + juce::String (hundredths / 100 % 60).paddedLeft ('0', 2) + "."
+         + juce::String (hundredths % 100).paddedLeft ('0', 2);
+}
+
+void ClipView::setRegion (ClipRegion r)
+{
+    region = r;
+    repaint();
+}
+
+bool ClipView::canSelect() const
+{
+    return mode == Mode::source && thumbnail.getTotalLength() > 0.0;
+}
+
+juce::Rectangle<int> ClipView::waveArea() const
+{
+    return getLocalBounds().reduced (10, 8).withTrimmedBottom (16);
+}
+
+double ClipView::secondsPerPixel() const
+{
+    return thumbnail.getTotalLength() / juce::jmax (1, waveArea().getWidth());
+}
+
+double ClipView::xToTime (float x) const
+{
+    return (x - (float) waveArea().getX()) * secondsPerPixel();
+}
+
+float ClipView::timeToX (double t) const
+{
+    return (float) waveArea().getX() + (float) (t / secondsPerPixel());
+}
+
+void ClipView::paintRegion (juce::Graphics& g)
+{
+    const auto area = waveArea().toFloat();
+    const float x1 = juce::jlimit (area.getX(), area.getRight(), timeToX (region.start));
+    const float x2 = juce::jlimit (area.getX(), area.getRight(), timeToX (region.end));
+
+    g.setColour (bg.withAlpha (0.75f));  // dim what won't be processed
+    g.fillRect (area.withRight (x1));
+    g.fillRect (area.withLeft (x2));
+
+    g.setColour (accent.withAlpha (0.12f));
+    g.fillRect (area.withLeft (x1).withRight (x2));
+    g.setColour (accent);
+    for (const float x : { x1, x2 })
+    {
+        g.fillRect (x - 1.0f, area.getY(), 2.0f, area.getHeight());
+        g.fillRoundedRectangle (x - 3.0f, area.getCentreY() - 9.0f, 6.0f, 18.0f, 2.0f);
+    }
+}
+
+void ClipView::mouseDown (const juce::MouseEvent& e)
+{
+    canDrag = canSelect() && isEnabled();  // JUCE sends clicks to disabled components too
+    if (! canDrag || ! e.mods.isLeftButtonDown())
+        return;
+    regionBeforeDrag = region;
+    dragTime = xToTime (e.position.x);
+    lastDragX = e.position.x;
+    regionDrag = RegionDrag (region, thumbnail.getTotalLength(), dragTime,
+                             edgePixels * secondsPerPixel());
+}
+
+void ClipView::mouseMove (const juce::MouseEvent& e)
+{
+    using Part = RegionDrag::Part;
+    if (! canSelect() || ! isEnabled())
+        return setMouseCursor (juce::MouseCursor::NormalCursor);
+    const auto part = RegionDrag::hitTest (region, thumbnail.getTotalLength(),
+                                           xToTime (e.position.x), edgePixels * secondsPerPixel());
+    setMouseCursor (part == Part::body    ? juce::MouseCursor::DraggingHandCursor
+                  : part == Part::outside ? juce::MouseCursor::IBeamCursor
+                                          : juce::MouseCursor::LeftRightResizeCursor);
+}
+
+void ClipView::mouseDoubleClick (const juce::MouseEvent&)
+{
+    if (! canSelect() || ! isEnabled() || region.isWhole())
+        return;
+    setRegion ({});
+    if (onRegionChanged)
+        onRegionChanged (region);
+}
+
 void ClipView::mouseDrag (const juce::MouseEvent& e)
 {
+    if (canDrag && canSelect() && e.mods.isLeftButtonDown())
+    {
+        // A plain click must not change the selection.
+        if (! selecting && std::abs (e.getDistanceFromDragStartX()) < 3)
+            return;
+        selecting = true;
+        dragTime += (e.position.x - lastDragX) * secondsPerPixel()
+                      * (e.mods.isShiftDown() ? fineDrag : 1.0);
+        lastDragX = e.position.x;
+        setRegion (regionDrag.moveTo (dragTime));
+        return;
+    }
     if (mode != Mode::result || dragOutStarted || ! file.existsAsFile())
         return;
     if (e.getDistanceFromDragStart() < 6)
@@ -92,6 +208,12 @@ void ClipView::mouseDrag (const juce::MouseEvent& e)
 
 void ClipView::mouseUp (const juce::MouseEvent&)
 {
+    if (selecting)
+    {
+        selecting = false;
+        if (region != regionBeforeDrag && onRegionChanged)
+            onRegionChanged (region);
+    }
     dragOutStarted = false;
 }
 

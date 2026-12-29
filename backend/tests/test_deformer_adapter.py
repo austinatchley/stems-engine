@@ -112,3 +112,27 @@ def test_unknown_model():
 def test_unknown_precision(net):
     with pytest.raises(ValueError, match="int8"):
         DeFormerSeparator("tiny", device="cpu", precision="int8", _model=copy.deepcopy(net))
+
+
+def test_region_through_the_engine(sep, tmp_path):
+    """Only the selection (plus context) reaches the model, and the twelve stems
+    line up with it: they sum to the selected part of the clip."""
+    from stemprompt import audio as A
+    from stemprompt.engine import Engine
+
+    sr = 44100
+    clip = np.random.default_rng(3).uniform(-0.3, 0.3, (2, 8 * sr)).astype(np.float32)
+    A.save(tmp_path / "clip.wav", clip, sr)
+    lengths, separate = [], sep.separate
+
+    def spy(audio, *args):
+        lengths.append(audio.shape[-1])
+        return separate(audio, *args)
+
+    sep.separate = spy
+    eng = Engine(sep, None, tmp_path / "cache", tmp_path / "out")
+    kept = eng.run(tmp_path / "clip.wav", "drums", start=3, end=5)
+    rest = eng.run(tmp_path / "clip.wav", "everything except drums", start=3, end=5)
+    total = A.load(kept.output_path)[0] + A.load(rest.output_path)[0]
+    np.testing.assert_allclose(total, clip[:, 3 * sr:5 * sr], atol=1e-4)
+    assert lengths == [4 * sr]

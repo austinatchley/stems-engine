@@ -5,6 +5,8 @@
 namespace ids
 {
     static const juce::Identifier source { "sourcePath" };
+    static const juce::Identifier regionStart { "regionStart" };
+    static const juce::Identifier regionEnd { "regionEnd" };
     static const juce::Identifier prompt { "prompt" };
     static const juce::Identifier result { "resultPath" };
 }
@@ -40,6 +42,21 @@ juce::File StemPromptProcessor::getSourceFile() const
 void StemPromptProcessor::setSourceFile (const juce::File& f)
 {
     state.setProperty (ids::source, f.getFullPathName(), nullptr);
+    setSourceRegion ({});
+}
+
+ClipRegion StemPromptProcessor::getSourceRegion() const
+{
+    return { (double) state.getProperty (ids::regionStart, 0.0),
+             (double) state.getProperty (ids::regionEnd, 0.0) };
+}
+
+void StemPromptProcessor::setSourceRegion (ClipRegion r)
+{
+    if (r.isWhole())
+        r = {};
+    state.setProperty (ids::regionStart, r.start, nullptr);
+    state.setProperty (ids::regionEnd, r.end, nullptr);
 }
 
 juce::String StemPromptProcessor::getPrompt() const
@@ -100,13 +117,31 @@ void StemPromptProcessor::timerCallback()
 
 // --------------------------------------------------------------------------- prepare
 
-void StemPromptProcessor::prepareSource (const juce::File& f)
+void StemPromptProcessor::deletePreviousPrepare (const juce::String& serverUrl)
+{
+    juce::String previous;
+    {
+        const juce::ScopedLock sl (prepareLock);
+        previous = std::exchange (lastPrepareId, {});
+    }
+    if (previous.isNotEmpty())
+        BackendClient (serverUrl).del ("/jobs/" + previous);  // no-op if it already finished
+}
+
+void StemPromptProcessor::cancelPrepare()
+{
+    ++prepareGeneration;
+    const auto url = getSettings().serverUrl();
+    runInBackground ([this, url] { deletePreviousPrepare (url); });
+}
+
+void StemPromptProcessor::prepareSource (const juce::File& f, ClipRegion region)
 {
     const int generation = ++prepareGeneration;
     const auto cfg = getSettings();
     const auto path = f.getFullPathName();
 
-    runInBackground ([this, generation, cfg, path]
+    runInBackground ([this, generation, cfg, path, region]
     {
         auto superseded = [this, generation]
         {
@@ -119,22 +154,29 @@ void StemPromptProcessor::prepareSource (const juce::File& f)
             return;
 
         BackendClient client (cfg.serverUrl());
-
-        juce::String previous;
-        {
-            const juce::ScopedLock sl (prepareLock);
-            previous = std::exchange (lastPrepareId, {});
-        }
-        if (previous.isNotEmpty())
-            client.del ("/jobs/" + previous);  // no-op if it already finished
+        deletePreviousPrepare (cfg.serverUrl());
 
         auto body = std::make_unique<juce::DynamicObject>();
         body->setProperty ("source_path", path);
+        if (! region.isWhole())
+        {
+            body->setProperty ("start", region.start);
+            body->setProperty ("end", region.end);
+        }
         auto r = client.post ("/prepare", juce::var (body.release()), 3000);
         if (r.ok())
         {
-            const juce::ScopedLock sl (prepareLock);
-            lastPrepareId = r.json.getProperty ("id", "").toString();
+            const auto id = r.json.getProperty ("id", "").toString();
+            {
+                const juce::ScopedLock sl (prepareLock);
+                if (prepareGeneration.load() == generation)
+                {
+                    lastPrepareId = id;
+                    return;
+                }
+            }
+            if (! shuttingDown.load())
+                client.del ("/jobs/" + id);  // superseded while it was being submitted
         }
     });
 }

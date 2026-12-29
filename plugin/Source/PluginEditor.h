@@ -30,6 +30,7 @@ private:
     void showSettings (bool show);
     void updateRunButton();
     void showPreviewStatus();
+    void regionChanged (ClipRegion);
 
     StemPromptProcessor& processor;
 
@@ -55,6 +56,7 @@ private:
     bool healthInFlight = false;
     int ticks = 0;
     int planGeneration = 0;
+    int regionGeneration = 0;        // debounces pre-separation while selecting
     bool planBlocked = false;        // /plan said the server can't run this prompt
     bool planCheckPending = false;   // prompt changed while a job ran; /plan not asked yet
     juce::uint32 lastBlocks = 0;     // preview: processBlock count at the last tick

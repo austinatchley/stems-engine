@@ -76,4 +76,7 @@ if(STEMPROMPT_BUILD_SMOKE_TEST)
     if(UNIX AND NOT APPLE)
         target_link_libraries(stemprompt_smoke PRIVATE CURL::libcurl)
     endif()
+
+    # Selection maths only: no JUCE.
+    add_executable(stemprompt_region_test tools/region_test.cpp)
 endif()

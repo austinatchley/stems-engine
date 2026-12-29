@@ -3,6 +3,7 @@
 #include <juce_events/juce_events.h>
 #include "BackendClient.h"
 #include "AppSettings.h"
+#include "ClipRegion.h"
 
 struct JobStatus
 {
@@ -15,6 +16,7 @@ struct JobStatus
     juce::String planSummary;   // e.g. "keep: drums; remove: 'kick' (from drums)"
     juce::String error;
     juce::File resultFile;
+    double sourceStart = 0.0;   // where the processed part begins in the clip (seconds)
 
     bool isBusy() const noexcept
     {
@@ -37,7 +39,8 @@ public:
 
     // Message thread. Returns false if a job is already running. `bpm` is the
     // host tempo (0 = unknown), for prompts like "at 150 bpm".
-    bool start (const juce::File& source, const juce::String& prompt, double bpm = 0.0);
+    bool start (const juce::File& source, const juce::String& prompt, double bpm = 0.0,
+                ClipRegion region = {});
     void cancel();
 
     JobStatus getStatus() const;
@@ -53,6 +56,7 @@ private:
     juce::File pendingSource;
     juce::String pendingPrompt;
     double pendingBpm = 0.0;
+    ClipRegion pendingRegion;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (JobRunner)
 };

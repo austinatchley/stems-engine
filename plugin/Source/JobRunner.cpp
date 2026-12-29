@@ -20,7 +20,8 @@ AppSettings JobRunner::getSettings() const
     return settings;
 }
 
-bool JobRunner::start (const juce::File& source, const juce::String& prompt, double bpm)
+bool JobRunner::start (const juce::File& source, const juce::String& prompt, double bpm,
+                       ClipRegion region)
 {
     if (isThreadRunning())
     {
@@ -34,6 +35,7 @@ bool JobRunner::start (const juce::File& source, const juce::String& prompt, dou
         pendingSource = source;
         pendingPrompt = prompt;
         pendingBpm = bpm;
+        pendingRegion = region;
     }
 
     JobStatus s;
@@ -83,6 +85,8 @@ JobStatus JobRunner::fromJson (const juce::var& j)
         s.error = j.getProperty ("error", {}).toString();
     if (j.getProperty ("result_path", {}).isString())
         s.resultFile = juce::File (j.getProperty ("result_path", {}).toString());
+    if (j.getProperty ("start", {}).isDouble() || j.getProperty ("start", {}).isInt())
+        s.sourceStart = (double) j.getProperty ("start", 0.0);
     if (st.isEmpty())
         s.error = "Malformed response from server";
     return s;
@@ -93,11 +97,13 @@ void JobRunner::run()
     juce::File source;
     juce::String prompt;
     double bpm = 0.0;
+    ClipRegion region;
     {
         const juce::ScopedLock sl (lock);
         source = pendingSource;
         prompt = pendingPrompt;
         bpm = pendingBpm;
+        region = pendingRegion;
     }
 
     auto cfg = getSettings();
@@ -140,6 +146,11 @@ void JobRunner::run()
     body->setProperty ("prompt", prompt);
     if (bpm > 0.0)
         body->setProperty ("bpm", bpm);
+    if (! region.isWhole())
+    {
+        body->setProperty ("start", region.start);
+        body->setProperty ("end", region.end);
+    }
     auto submitted = client.post ("/jobs", juce::var (body.release()));
     if (! submitted.ok())
         return fail (submitted.error);

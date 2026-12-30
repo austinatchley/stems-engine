@@ -4,3 +4,6 @@ __pycache__/
 .pytest_cache/
 .venv*/
 backend/*.log
+
+# Results of backend/scripts/compare_on_gpu.sh (audio and song names)
+gpu-compare-*/

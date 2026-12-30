@@ -51,6 +51,8 @@ backend/
   scripts/
     check_gpu.py                 GPU vs CPU timing check
     eval_separation.py           SDR against real stems, every kept-stem combination
+    compare_models.py            speed, memory, SDR and listening files per model
+    compare_on_gpu.sh            runs compare_models.py on a rented GPU over ssh
   tests/                         pytest; fake separators, no model downloads
 plugin/
   CMakeLists.txt                 JUCE 8 via FetchContent (or -DJUCE_DIR)
@@ -331,6 +333,10 @@ the only things the engine depends on.
   - **Not yet run on a GPU or on real music.** Checked so far: the real
     `deformer_s` weights on CPU, one 4 s synthetic clip. To compare it with Demucs on the same four
     stems: `python scripts/eval_separation.py songs --model deformer_s`.
+    To compare speed, memory and sound as well, on a rented NVIDIA machine:
+    `scripts/compare_on_gpu.sh songs user@host` (its header explains the
+    folder layout and options). It also tests whether each model runs in 7 GB,
+    which is a hint for an 8 GB card, not proof: ROCm allocates differently.
 - **AudioSep** (`audiosep_sep.py`): 32 kHz mono model, run per channel to keep
   stereo. Not on PyPI: clone `Audio-AGI/AudioSep`, download its checkpoint,
   and start with `--text-backend audiosep --audiosep-root <clone>`.

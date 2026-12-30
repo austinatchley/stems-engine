@@ -23,7 +23,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .engine import Cancelled, Engine
+from .engine import Cancelled, Engine, resolve_region
 from .planner import PlanError
 from .separators import SeparatorUnavailable
 
@@ -43,6 +43,8 @@ class Job:
     kind: str = "separate"  # separate | prepare
     output_dir: str | None = None
     bpm: float | None = None  # the DAW's tempo, for "at 150 bpm"
+    start: float | None = None  # region of the source, in seconds; None = clip edge
+    end: float | None = None
     status: str = "queued"  # queued | running | done | error | cancelled
     stage: str = "Queued"
     progress: float = 0.0
@@ -79,22 +81,29 @@ class JobManager:
     # ------------------------------------------------------------------ API
 
     def submit(self, source_path: str, prompt: str, output_dir: str | None = None,
-               bpm: float | None = None) -> Job:
+               bpm: float | None = None, start: float | None = None,
+               end: float | None = None) -> Job:
         # Validate the prompt up front so the plugin gets an immediate error.
         plan = self.engine.plan(prompt, bpm)
         if (why := self.engine.problem(plan)) is not None:
             raise PlanError(why)
+        resolve_region(Path(source_path), start, end)
         job = Job(id=uuid.uuid4().hex[:12], source_path=source_path, prompt=prompt,
-                  output_dir=output_dir, bpm=bpm, plan_summary=plan.summary())
+                  output_dir=output_dir, bpm=bpm, start=start, end=end,
+                  plan_summary=plan.summary())
         return self._enqueue(job)
 
-    def prepare(self, source_path: str) -> Job:
+    def prepare(self, source_path: str, start: float | None = None,
+                end: float | None = None) -> Job:
+        resolve_region(Path(source_path), start, end)
         with self._lock:
             for j in self._jobs.values():
-                if (j.kind == "prepare" and j.source_path == source_path
+                if (j.kind == "prepare"
+                        and (j.source_path, j.start, j.end) == (source_path, start, end)
                         and j.status in ("queued", "running")):
                     return j.snapshot()  # merge duplicate drops of the same clip
-        job = Job(id=uuid.uuid4().hex[:12], source_path=source_path, kind="prepare")
+        job = Job(id=uuid.uuid4().hex[:12], source_path=source_path, kind="prepare",
+                  start=start, end=end)
         return self._enqueue(job)
 
     def get(self, job_id: str) -> Job | None:
@@ -157,7 +166,8 @@ class JobManager:
             try:
                 if job.kind == "prepare":
                     self.engine.prepare(job.source_path, progress=progress,
-                                        cancelled=lambda: job.cancel_requested)
+                                        cancelled=lambda: job.cancel_requested,
+                                        start=job.start, end=job.end)
                     self._update(job_id, status="done", stage="Stems ready", progress=1.0,
                                  finished=time.time())
                     continue
@@ -165,7 +175,7 @@ class JobManager:
                     job.source_path, job.prompt, progress=progress,
                     cancelled=lambda: job.cancel_requested,
                     output_dir=Path(job.output_dir) if job.output_dir else None,
-                    bpm=job.bpm)
+                    bpm=job.bpm, start=job.start, end=job.end)
                 self._update(job_id, status="done", stage="Done", progress=1.0,
                              result_path=str(res.output_path), finished=time.time())
             except Cancelled:

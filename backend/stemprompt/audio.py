@@ -13,14 +13,25 @@ from scipy.signal import resample_poly
 SUPPORTED_EXTS = {".wav", ".aif", ".aiff", ".flac", ".ogg", ".mp3"}
 
 
-def load(path: str | Path) -> tuple[np.ndarray, int]:
-    data, sr = sf.read(str(path), dtype="float32", always_2d=True)  # (n, ch)
+def load(path: str | Path, start: int = 0, stop: int | None = None) -> tuple[np.ndarray, int]:
+    """The whole file, or only samples [start, stop)."""
+    # Seeking in an MP3 gives a few frames of silence first (the decoder needs
+    # the frames before), so decode from the beginning and cut.
+    skip = start if Path(path).suffix.lower() == ".mp3" else 0
+    data, sr = sf.read(str(path), dtype="float32", always_2d=True,  # (n, ch)
+                       start=start - skip, stop=stop)
+    data = data[skip:]
     return np.ascontiguousarray(data.T), sr
 
 
 def samplerate(path: str | Path) -> int:
     """From the file header: no decode."""
     return sf.info(str(path)).samplerate
+
+
+def frames(path: str | Path) -> int:
+    """Length in samples, from the file header: no decode."""
+    return sf.info(str(path)).frames
 
 
 def duration(path: str | Path) -> float:
